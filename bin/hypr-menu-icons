@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""hypr-menu-icons: the small PNG previews shown in the SUPER+O and SUPER+I menus.
+
+Writes ~/.cache/hypr-menu/icons/:
+  colour-<NAME>.png   } 200x24 mini waybar: desktops 1-4 (1 active) plus cpu / ram / volume,
+  style-<NAME>.png    } drawn by GTK from the REAL waybar CSS, the way waybar draws itself
+  outline-<name>.png  } (same widget names: window#waybar, #workspaces button, #cpu ...)
+  set-*.png             32x20 gap / border / cursor / toggle sketches for SUPER+I (Pillow)
+
+Each SUPER+O preview shows what the bar would look like if that row were picked, with the
+other choices kept as they are now: colour rows use the current style and outline,
+outline rows the current style, style rows the current outline. Outline and style rows
+are always drawn in the off-white GREY colour (PREVIEW_COLOUR), not the active one. Style
+rows show no module shape, only the cpu label in that style's own format (text vs
+Nerd Font icons). All of them have a transparent background (see render_module).
+The CSS is assembled exactly like waybar-theme-picker's build() does it, with the
+@import lines inlined (module-geometry.css, then the outline, then the theme).
+
+Cheap (about 30 tiny images), so the pickers rerun it every time they open.
+"""
+import json, os, re, tempfile
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+import numpy as np
+from PIL import Image, ImageDraw
+
+WAYBAR = os.path.expanduser("~/.config/waybar")
+OUT = os.path.expanduser("~/.cache/hypr-menu/icons")
+ACCENT_FILE = os.path.expanduser("~/.config/hypr-menu/accent")
+PREVIEW = (200, 24)
+SS = 4
+BAR_BG = (28, 28, 32, 255)
+EDGE = (58, 58, 66, 255)
+GREY = (150, 150, 160, 255)
+
+
+def read(*parts):
+    try:
+        return open(os.path.join(WAYBAR, *parts)).read()
+    except OSError:
+        return ""
+
+
+def state(name, default):
+    return read(name).strip() or default
+
+
+def no_imports(css):
+    return re.sub(r"@import[^;]*;", "", css)
+
+
+# ── SUPER+O previews, rendered by GTK from the real CSS ───────────────────────
+def bar_css(colour, style, outline):
+    parts = [no_imports(read("module-geometry.css")),
+             no_imports(read("outlines", outline + ".css")),
+             no_imports(read("themes", colour + ".css"))]
+    if style != "PERSONAL":
+        parts.append(read("palettes", colour + ".css") or "@define-color accent #ffffff;")
+        parts.append(no_imports(read("styles", style, "style.css")))
+    if colour_mode() == "uniform":                 # same order as waybar-theme-picker's build()
+        if style == "PERSONAL":
+            parts.append(read("palettes", colour + ".css") or "@define-color accent #ffffff;")
+        parts.append(read("colour-modes", "uniform.css"))
+    return "\n".join(parts)
+
+
+def colour_mode():
+    m = read(".colour_mode").strip()
+    return m or ("uniform" if state(".active_style", "") == "MINIMUM" else "pattern")
+
+
+def palette_accent(name):
+    m = re.search(r"@define-color\s+accent\s+#([0-9a-fA-F]{6})", read("palettes", name + ".css"))
+    return tuple(int(m.group(1)[i:i + 2], 16) for i in (0, 2, 4)) + (255,) if m else GREY
+
+
+def _render_on(css, labels, bg):
+    """Draw the labels (name, Pango markup). bg None = the bar's real background, else
+    the bar is forced to that colour. Returns (RGB float array, [module rects])."""
+    # The bar's 2px bottom border is never part of a preview, only the modules are.
+    css += "\nwindow#waybar { border-width: 0; }\n"
+    if bg:
+        css += ("window#waybar, window#waybar .modules-right "
+                f"{{ background-color: {bg}; background-image: none; }}\n")
+    screen = Gdk.Screen.get_default()
+    prov = Gtk.CssProvider()
+    try:
+        prov.load_from_data(css.encode())
+    except GLib.Error as e:
+        print(f"CSS error: {e}")
+        return None
+    Gtk.StyleContext.add_provider_for_screen(screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+    win = Gtk.OffscreenWindow()
+    win.set_name("waybar")                               # -> window#waybar
+    right = Gtk.Box()
+    right.get_style_context().add_class("modules-right")
+    lbls = []
+    for name, markup in labels:
+        lbl = Gtk.Label(name=name)
+        lbl.set_markup(markup)
+        right.add(lbl)
+        lbls.append(lbl)
+    win.add(right)
+    win.show_all()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    pb = win.get_pixbuf()
+    # GTK3 allocation = the module's border box (margins excluded), window coordinates
+    rects = [(r.x, r.y, r.width, r.height) for r in (l.get_allocation() for l in lbls)]
+    Gtk.StyleContext.remove_provider_for_screen(screen, prov)
+    win.destroy()
+    if pb is None:
+        return None
+    with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
+        pb.savev(tmp.name, "png", [], [])
+        return np.asarray(Image.open(tmp.name).convert("RGB"), dtype=float), rects
+
+
+def render_module(css, labels=(("cpu", "CPU 7%"),), keep_fill=True):
+    """The modules as they look on the bar, with everything AROUND them transparent.
+
+    Three renders: on black, on white, and on the bar's real background.
+    - Black + white give each pixel's alpha (difference matting: a pixel the module
+      covers is the same in both, bare bar differs by 255, glows/edges in between).
+      That is what is used OUTSIDE the module shape: transparent bar, soft glows kept.
+    - INSIDE the module shape the real-background render is used, fully opaque, so a
+      module's fill and colours look exactly as on the bar (a glass or tinted fill
+      over the dark bar, not over whatever the menu row is).
+    The shape is the module's rect minus its rounded corners: the corner pixels are
+    the near-transparent ones reachable from the rect's edge (flood fill). Pixels on
+    the shape's boundary keep the matte, which antialiases the corners.
+    keep_fill=False (style rows, no shape at all): matte everywhere, text only."""
+    passes = [_render_on(css, labels, bg) for bg in ("#000000", "#ffffff", None)]
+    if any(p is None for p in passes):
+        return None
+    (k, rects), (w, _), (real, _) = passes
+    if not (k.shape == w.shape == real.shape):
+        return None
+    a = np.clip(1 - (w - k).mean(axis=2) / 255, 0, 1)
+    col = np.where(a[..., None] > 0.004, k / np.maximum(a, 0.004)[..., None], 0)
+    out = np.dstack([np.clip(col, 0, 255), a * 255])
+
+    if keep_fill:
+        H, W = a.shape
+        corner = np.zeros((H, W), bool)          # inside a rect but outside the shape
+        shape = np.zeros((H, W), bool)
+        for x, y, rw, rh in rects:
+            x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + rw, W), min(y + rh, H)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            low = a[y0:y1, x0:x1] < 0.03
+            seen = np.zeros_like(low)
+            stack = [(r, c) for r in range(y1 - y0) for c in (0, x1 - x0 - 1)] + \
+                    [(r, c) for c in range(x1 - x0) for r in (0, y1 - y0 - 1)]
+            while stack:
+                r, c = stack.pop()
+                if 0 <= r < y1 - y0 and 0 <= c < x1 - x0 and low[r, c] and not seen[r, c]:
+                    seen[r, c] = True
+                    stack += [(r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)]
+            # An open shape (rails: lines, no closed border or fill) lets the flood
+            # run through the whole module. Then there is no fill to keep: leave the
+            # matte alone, or the text would get opaque dark fringes.
+            if seen.mean() > 0.25:
+                continue
+            corner[y0:y1, x0:x1] |= seen
+            shape[y0:y1, x0:x1] |= ~seen
+        # boundary of the shape (touching a corner pixel) keeps the matte for smooth edges
+        near = np.zeros_like(corner)
+        near[1:] |= corner[:-1]; near[:-1] |= corner[1:]
+        near[:, 1:] |= corner[:, :-1]; near[:, :-1] |= corner[:, 1:]
+        solid = shape & ~near
+        out[solid, :3] = real[solid]
+        out[solid, 3] = 255
+    return Image.fromarray(out.round().astype(np.uint8), "RGBA")
+
+
+# Style rows: no module shape (that is the outline's job and made both rows look the
+# same), just the cpu and memory labels in the style's real format string from its
+# config, so the difference that matters (CPU text vs Nerd Font icon) is what shows.
+NO_SHAPE = """
+window#waybar #cpu, window#waybar #memory {
+    background-color: transparent; background-image: none;
+    border-width: 0; border-color: transparent; box-shadow: none;
+}
+"""
+
+
+def module_format(config_text, module):
+    """The "format" string of one module from a waybar jsonc (comments ignored)."""
+    m = re.search(r'"' + re.escape(module) + r'"\s*:\s*\{(.*?)\n\s*\}', config_text, re.S)
+    f = m and re.search(r'^\s*"format"\s*:\s*("(?:[^"\\]|\\.)*")', m.group(1), re.M)
+    return json.loads(f.group(1)) if f else None
+
+
+def style_labels(colour, style):
+    cfg = read("themes", colour + ".jsonc") if style == "PERSONAL" else read("styles", style, "config.jsonc")
+    labels = []
+    for module, fallback in (("cpu", "CPU {usage}%"),):    # one example is enough
+        fmt = module_format(cfg, module) or fallback
+        fmt = re.sub(r"\{usage[^}]*\}", "7", fmt)
+        fmt = re.sub(r"\{used[^}]*\}", "5.2", fmt)
+        # Inline value colours beat CSS, so drop them: the whole label is OFF_WHITE.
+        fmt = re.sub(r"<span foreground=.#[0-9a-fA-F]{3,8}.>(.*?)</span>", r"\1", fmt)
+        labels.append((module, fmt))
+    return labels
+
+
+def save_padded(images):
+    """Same canvas for every row (widest sample), so the names stay in one column."""
+    if not images:
+        return
+    W = max(im.width for im in images.values())
+    H = max(im.height for im in images.values())
+    for path, im in images.items():
+        c = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        c.paste(im, (0, (H - im.height) // 2), im)
+        c.save(path)
+
+
+# Colour rows: four small solid squares from the theme itself: first and last desktop
+# number (shows a fade such as DARKRED's), then the cpu and memory module colours.
+def theme_swatches(name):
+    css = re.sub(r"/\*.*?\*/", "", read("themes", name + ".css"), flags=re.S)   # comments
+    blocks = re.findall(r"([^{}]+)\{([^}]*)\}", css)
+
+    def colour_of(sel):
+        for sels, body in blocks:
+            if sel in [s.strip() for s in sels.split(",")]:
+                m = re.search(r"(?<![-\w])color:\s*(#[0-9a-fA-F]{6})", body)
+                if m:
+                    h = m.group(1).lstrip("#")
+                    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+        return None
+    cols = [colour_of("#workspaces button:nth-child(1)"), colour_of("#workspaces button:nth-child(8)"),
+            colour_of("#cpu"), colour_of("#memory")]
+    cols = [c for c in cols if c] or [GREY]
+    return (cols * 4)[:4]
+
+
+def colour_squares(name, path):
+    n, size, gap = 4, 11, 3
+    w = n * size + (n - 1) * gap
+    img, d = canvas(w, size)
+    # Uniform mode: the bar is all one accent, so show that (full, then fading) instead
+    # of the theme's pattern colours.
+    if colour_mode() == "uniform":
+        a = palette_accent(name)
+        swatches = [a, alpha(a, 0.75), alpha(a, 0.5), alpha(a, 0.3)]
+    else:
+        swatches = theme_swatches(name)
+    for i, c in enumerate(swatches):
+        x = i * (size + gap)
+        d.rounded_rectangle(S(x, 0, x + size - 0.5, size - 0.5), radius=2 * SS, fill=c,
+                            outline=(255, 255, 255, 40), width=SS // 2)
+    save(img, w, size, os.path.basename(path))
+
+
+PREVIEW_COLOUR = "GREY"   # style/outline previews use this theme (neutral fills)...
+OFF_WHITE = "#E8DFCC"     # ...with the text, and so every currentColor border/glow, in this
+# 2 ids + a class: outranks the theme, outline and style rules (at most 2 ids each)
+PREVIEW_TEXT = f"""
+window#waybar .modules-right #cpu, window#waybar .modules-right #memory {{ color: {OFF_WHITE}; }}
+"""
+
+
+def waybar_previews():
+    style = state(".active_style", "PERSONAL").upper()
+    outline = state(".active_outline", "box")
+    colours = sorted(f[:-4] for f in os.listdir(os.path.join(WAYBAR, "themes")) if f.endswith(".css"))
+    # Fixed preview colour rather than the active one, so the menu stays blue whatever
+    # colour the bar has (TRD made every preview yellow). Fall back if GREY is removed.
+    colour = PREVIEW_COLOUR if PREVIEW_COLOUR in colours else state(".active_theme", colours[0])
+    outlines = sorted(f[:-4] for f in os.listdir(os.path.join(WAYBAR, "outlines")) if f.endswith(".css"))
+    styles = ["PERSONAL"] + sorted(
+        d for d in os.listdir(os.path.join(WAYBAR, "styles"))
+        if os.path.isfile(os.path.join(WAYBAR, "styles", d, "style.css")))
+    if outline not in outlines:
+        outline = outlines[0] if outlines else "box"
+    for c in colours:
+        colour_squares(c, os.path.join(OUT, f"colour-{c}.png"))
+    samples = {}                                  # outlines and styles share one canvas size
+    for o in outlines:
+        samples[os.path.join(OUT, f"outline-{o}.png")] = render_module(bar_css(colour, style, o) + PREVIEW_TEXT)
+    for s in styles:
+        samples[os.path.join(OUT, f"style-{s}.png")] = render_module(
+            bar_css(colour, s, outline) + NO_SHAPE + PREVIEW_TEXT, style_labels(colour, s), keep_fill=False)
+    save_padded({p: im for p, im in samples.items() if im is not None})
+
+
+# ── SUPER+I preset sketches (Pillow, drawn at 4x then downsampled) ────────────
+def accent():
+    try:
+        return tuple(int(v) for v in open(ACCENT_FILE).read().split(",")) + (255,)
+    except (OSError, ValueError):
+        return (59, 130, 246, 255)
+
+
+def alpha(c, a):
+    return c[:3] + (int(255 * a),)
+
+
+def canvas(w, h):
+    img = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
+    return img, ImageDraw.Draw(img)
+
+
+def save(img, w, h, name):
+    img.resize((w, h), Image.LANCZOS).save(os.path.join(OUT, name))
+
+
+def S(*v):
+    return [x * SS for x in v]
+
+
+def gaps_icon(gi, go, a):
+    img, d = canvas(32, 20)
+    d.rounded_rectangle(S(0, 0, 31.5, 19.5), radius=2 * SS, fill=BAR_BG, outline=EDGE, width=SS)
+    o, i = go / 4, gi / 2                 # screen gap / gap between windows, scaled down
+    d.rounded_rectangle(S(1 + o, 1 + o, 16 - i, 19 - o), radius=SS, outline=a, width=SS, fill=alpha(a, 0.15))
+    d.rounded_rectangle(S(16 + i, 1 + o, 31 - o, 19 - o), radius=SS, outline=alpha(a, 0.6), width=SS,
+                        fill=alpha(a, 0.08))
+    save(img, 32, 20, f"set-gaps-{gi}-{go}.png")
+
+
+def border_icon(px, a):
+    img, d = canvas(32, 20)
+    d.rounded_rectangle(S(4, 2, 28, 18), radius=2 * SS, fill=(40, 40, 46, 255))
+    if px:
+        d.rounded_rectangle(S(4, 2, 28, 18), radius=2 * SS, outline=a, width=int(px * 1.3 * SS))
+    else:
+        d.rounded_rectangle(S(4, 2, 28, 18), radius=2 * SS, outline=EDGE, width=SS // 2)
+    save(img, 32, 20, f"set-border-{px}.png")
+
+
+def cursor_icon(shape, a):
+    img, d = canvas(32, 20)
+    d.rounded_rectangle(S(0, 0, 31.5, 19.5), radius=2 * SS, fill=BAR_BG, outline=EDGE, width=SS)
+    for x in (5, 10):
+        d.rounded_rectangle(S(x, 8, x + 3, 12), radius=SS // 2, fill=GREY)
+    if shape == "block":
+        d.rectangle(S(15, 6, 20, 14), fill=alpha(a, 0.7))
+    else:
+        d.rectangle(S(15, 5, 16, 15), fill=a)
+    save(img, 32, 20, f"set-cursor-{shape}.png")
+
+
+def toggle_icon(name, on, a):
+    img, d = canvas(32, 20)
+    d.rounded_rectangle(S(4, 5, 28, 15), radius=5 * SS, fill=alpha(a, 0.85) if on else (60, 60, 68, 255))
+    x = 18 if on else 5
+    d.ellipse(S(x + 0.5, 6, x + 9, 14), fill=(240, 240, 245, 255))
+    save(img, 32, 20, f"set-{name}-{'on' if on else 'off'}.png")
+
+
+def settings_icons():
+    a = accent()
+    for gi, go in ((0, 0), (2, 6), (3, 12), (6, 20)):
+        gaps_icon(gi, go, a)
+    for px in (0, 1, 2, 3):
+        border_icon(px, a)
+    for shape in ("block", "beam"):
+        cursor_icon(shape, a)
+    for name in ("net", "clock", "uniform"):
+        toggle_icon(name, True, a)
+        toggle_icon(name, False, a)
+
+
+if __name__ == "__main__":
+    os.makedirs(OUT, exist_ok=True)
+    for f in os.listdir(OUT):                # drop previews of removed themes/outlines
+        if f.startswith(("colour-", "outline-", "style-")):
+            os.remove(os.path.join(OUT, f))
+    waybar_previews()
+    settings_icons()

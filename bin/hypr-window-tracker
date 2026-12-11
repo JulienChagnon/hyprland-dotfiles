@@ -1,213 +1,365 @@
 #!/usr/bin/env python3
 """
-hypr-window-tracker — event daemon that records the last closed Hyprland window.
+hypr-window-tracker: event daemon that remembers recently closed Hyprland windows.
 
-Connects to Hyprland's socket2 event stream and maintains a live registry of
-open windows. Whenever a window closes, its snapshot (class, cwd, foreground
-command) is written to STATE_FILE so hypr-reopen-last can reopen it.
+It listens to Hyprland's socket2 event stream and keeps a snapshot of every open
+window. The snapshot is taken while the window's processes are still alive,
+because by the time "closewindow" arrives they may already be gone. On close,
+the snapshot is pushed onto a stack in STACK_FILE (newest first) that
+hypr-reopen-last pops (SUPER+T).
 
-Start via exec-once in hyprland.conf:
-    exec-once = hypr-window-tracker
+What a snapshot records:
+  terminals (kitty...)  cwd of the shell, the foreground command, and, when the
+                        foreground process is Claude Code, its session id (read
+                        from ~/.claude/sessions/<pid>.json) so the exact
+                        conversation can be resumed.
+  other apps            how to relaunch it: a Chrome/Chromium web app, a flatpak
+                        app id, a .desktop entry (gtk-launch), or its argv.
+
+Started from hyprland.lua (hl.exec_cmd). Only one instance runs (flock).
 """
 
+import fcntl
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-STATE_FILE = Path.home() / ".local/share/hypr-reopen/last_closed.json"
-STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+STATE_DIR = Path.home() / ".local/share/hypr-reopen"
+STACK_FILE = STATE_DIR / "closed.json"
+LOCK_FILE = STATE_DIR / "tracker.lock"
+STACK_MAX = 15
+
+CLAUDE_SESSIONS = Path.home() / ".claude/sessions"
+CLAUDE_PROJECTS = Path.home() / ".claude/projects"
 
 SHELLS = {"bash", "zsh", "fish", "sh", "dash", "ksh"}
-TERMINAL_CLASSES = {"kitty", "foot", "alacritty", "wezterm", "gnome-terminal", "xterm"}
+TERMINAL_CLASSES = {"kitty", "foot", "alacritty", "org.wezfurlong.wezterm",
+                    "com.mitchellh.ghostty", "xterm"}
+
+# Popups and helpers that are pointless to "reopen". Matched on class or title.
+IGNORE_PREFIXES = ("hypr-",)
+IGNORE_CLASSES = {"waybar-chart", "io.missioncenter.MissionCenter", "hyprland-run",
+                  "satty", "xdg-desktop-portal-gtk", "xdg-desktop-portal-hyprland"}
+
+SETTLE = 0.7          # seconds a window must be quiet before it is re-snapshotted
+FULL_REFRESH = 20.0   # seconds between snapshots of every window (catches silent cd)
+
+
+def log(msg):
+    print(f"hypr-window-tracker: {msg}", file=sys.stderr, flush=True)
 
 
 # ---------------------------------------------------------------------------
 # /proc helpers
 # ---------------------------------------------------------------------------
 
-def proc_readlink(path):
+def readlink(path):
     try:
         return os.readlink(path)
     except OSError:
         return None
 
 
-def proc_cmdline(pid):
+def read_text(path):
     try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return f.read().decode("utf-8", errors="replace").replace("\x00", " ").strip()
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", errors="replace")
     except OSError:
         return None
 
 
-def exe_name(pid):
-    exe = proc_readlink(f"/proc/{pid}/exe") or ""
-    return os.path.basename(exe)
+def argv_of(pid):
+    raw = read_text(f"/proc/{pid}/cmdline")
+    return [a for a in raw.split("\x00") if a] if raw else []
+
+
+def comm_of(pid):
+    return (read_text(f"/proc/{pid}/comm") or "").strip()
 
 
 def children_of(pid):
+    """Direct children, from /proc/PID/task/*/children (no fork of pgrep)."""
+    kids = []
     try:
-        out = subprocess.run(
-            ["pgrep", "-P", str(pid)], capture_output=True, text=True
-        ).stdout.strip()
-        return [int(p) for p in out.split() if p]
-    except Exception:
-        return []
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            txt = read_text(f"/proc/{pid}/task/{tid}/children") or ""
+            kids += [int(p) for p in txt.split()]
+    except OSError:
+        pass
+    return kids
+
+
+def tpgid_of(pid):
+    """Foreground process group of the process's controlling terminal.
+
+    /proc/PID/stat field 8. The comm field (2) can contain spaces and ')', so
+    split after the LAST ')'. After it, fields start at 3 (state), so tpgid is
+    index 5 of the remainder.
+    """
+    stat = read_text(f"/proc/{pid}/stat")
+    if not stat:
+        return None
+    rest = stat[stat.rfind(")") + 2:].split()
+    try:
+        return int(rest[5])
+    except (IndexError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------
 # Terminal introspection
 # ---------------------------------------------------------------------------
 
-def find_shell_child(terminal_pid):
-    """Return the PID of the direct shell child of a terminal process."""
-    for child_pid in children_of(terminal_pid):
-        if exe_name(child_pid) in SHELLS:
-            return child_pid
+def claude_session(pid):
+    """Claude Code writes ~/.claude/sessions/<pid>.json while it runs."""
+    try:
+        d = json.loads((CLAUDE_SESSIONS / f"{pid}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    sid = d.get("sessionId")
+    if not sid:
+        return None
+    # A session with no transcript yet (never sent a message) cannot be resumed.
+    has_transcript = any(CLAUDE_PROJECTS.glob(f"*/{sid}.jsonl"))
+    return {"session_id": sid, "cwd": d.get("cwd"), "resumable": has_transcript,
+            "name": d.get("name")}
+
+
+def terminal_info(term_pid):
+    """terminal -> root child (shell, or the program for `kitty -e prog`) -> foreground."""
+    # kitty also forks a `kitten __atexit__` helper; skip it. Prefer a shell child,
+    # else the program itself (`kitty -e claude` has no shell in between).
+    kids = [k for k in children_of(term_pid) if comm_of(k) not in ("kitten", "")]
+    if not kids:
+        return {"cwd": readlink(f"/proc/{term_pid}/cwd")}
+    shells = [k for k in kids if comm_of(k) in SHELLS]
+    root = shells[0] if shells else kids[0]
+    root_is_shell = comm_of(root) in SHELLS
+    info = {"cwd": readlink(f"/proc/{root}/cwd"), "via_shell": root_is_shell}
+
+    if root_is_shell:
+        fg = tpgid_of(root)
+        if not fg or fg <= 0 or fg == root:
+            return info                     # idle prompt
+    else:
+        fg = root                           # kitty -e claude, kitty -e htop, ...
+
+    info["fg_argv"] = argv_of(fg)
+    # Claude may be the fg process itself or a child of it (e.g. a wrapper script).
+    for pid in [fg] + children_of(fg):
+        sess = claude_session(pid)
+        if sess:
+            info["claude"] = sess
+            break
+    return info
+
+
+# ---------------------------------------------------------------------------
+# App relaunch recipe (computed while the process is alive)
+# ---------------------------------------------------------------------------
+
+def desktop_dirs():
+    dirs = [Path.home() / ".local/share/applications",
+            Path.home() / ".local/share/flatpak/exports/share/applications",
+            Path("/var/lib/flatpak/exports/share/applications")]
+    for d in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":"):
+        dirs.append(Path(d) / "applications")
+    return [d for d in dirs if d.is_dir()]
+
+
+def find_desktop_id(wclass):
+    """Match the window class to a .desktop file: by file name, then StartupWMClass."""
+    wl = wclass.lower()
+    files = [f for d in desktop_dirs() for f in d.glob("*.desktop")]
+    for f in files:
+        if f.stem.lower() == wl:
+            return f.stem
+    for f in files:
+        txt = read_text(f) or ""
+        m = re.search(r"^StartupWMClass=(.+)$", txt, re.M)
+        if m and m.group(1).strip().lower() == wl:
+            return f.stem
     return None
 
 
-def terminal_info(terminal_pid):
-    """
-    Walk terminal -> shell -> foreground child.
+CHROME_APP = re.compile(r"^(?:chrome|chromium)-(.+?)__(.*?)-(Default|Profile_\d+)$")
 
-    Returns (foreground_cmdline, cwd) where:
-    - cwd       is the shell's working directory (where you'd want to reopen)
-    - foreground_cmdline is the command running inside the shell, or None if
-      it's just an idle shell prompt
-    """
-    shell_pid = find_shell_child(terminal_pid)
-    if shell_pid is None:
-        return None, proc_readlink(f"/proc/{terminal_pid}/cwd")
 
-    shell_cwd = proc_readlink(f"/proc/{shell_pid}/cwd") or str(Path.home())
+def app_recipe(client):
+    pid, wclass = client.get("pid", 0), client.get("class", "")
+    argv = argv_of(pid)
 
-    for grandchild_pid in children_of(shell_pid):
-        name = exe_name(grandchild_pid)
-        if name and name not in SHELLS:
-            return proc_cmdline(grandchild_pid), shell_cwd
+    # 1. Chromium web app: class "chrome-<host>__<path>-<Profile_N>"
+    m = CHROME_APP.match(wclass)
+    if m:
+        host, path, profile = m.groups()
+        url = f"https://{host}/{path.replace('_', '/')}"
+        # Chromium overwrites its argv with one space-joined string, so use the
+        # binary name instead (and the /usr/bin wrapper if there is one).
+        exe = os.path.basename(readlink(f"/proc/{pid}/exe") or "chromium-browser")
+        browser = shutil.which(exe) or readlink(f"/proc/{pid}/exe")
+        return {"how": "argv", "argv": [browser, f"--profile-directory={profile.replace('_', ' ')}",
+                                        f"--app={url}"]}
 
-    return None, shell_cwd
+    # 2. Flatpak: the systemd scope is app-flatpak-<appid>-<n>.scope
+    m = re.search(r"app-flatpak-(.+)-\d+\.scope", read_text(f"/proc/{pid}/cgroup") or "")
+    if m:
+        return {"how": "argv", "argv": ["flatpak", "run", m.group(1)]}
+
+    # 3. Desktop entry: handles D-Bus single-instance apps (gnome-text-editor's
+    #    process is a "--gapplication-service" that would open no window).
+    did = find_desktop_id(wclass) or find_desktop_id(client.get("initialClass", ""))
+    if did:
+        return {"how": "argv", "argv": ["gtk-launch", did]}
+
+    # 4. The process's own argv
+    if argv and "--gapplication-service" not in argv:
+        return {"how": "argv", "argv": argv}
+
+    # 5. Class name as a command, if there is one
+    if shutil.which(wclass.lower()):
+        return {"how": "argv", "argv": [wclass.lower()]}
+    return None
 
 
 # ---------------------------------------------------------------------------
-# hyprctl wrappers
+# Snapshot
 # ---------------------------------------------------------------------------
 
-def hyprctl(*args):
-    r = subprocess.run(["hyprctl"] + list(args), capture_output=True, text=True)
-    return r.stdout
+HELPER_TITLE = re.compile(r"hypr-[a-z-]+")   # whole title, e.g. "hypr-app-launcher"
 
 
-def get_clients():
-    try:
-        return {c["address"]: c for c in json.loads(hyprctl("-j", "clients"))}
-    except Exception:
-        return {}
+def ignored(client):
+    # Titles only count when they are exactly a helper's name: a document title
+    # like "hypr-window-tracker.md - Text Editor" must not be ignored.
+    c, t = client.get("class", ""), client.get("title", "")
+    return (c in IGNORE_CLASSES or c.startswith(IGNORE_PREFIXES)
+            or HELPER_TITLE.fullmatch(t) is not None)
 
-
-# ---------------------------------------------------------------------------
-# Snapshot builder
-# ---------------------------------------------------------------------------
 
 def snapshot(client):
-    """Build a serialisable dict for a window while it is still alive."""
-    pid = client.get("pid", 0)
-    wclass = client.get("class", "")
-
-    snap = {
-        "class": wclass,
-        "title": client.get("title", ""),
-        "pid": pid,
-        "cwd": None,
-        "foreground_cmd": None,
-    }
-
+    pid, wclass = client.get("pid", 0), client.get("class", "")
+    snap = {"class": wclass, "title": client.get("title", ""), "pid": pid,
+            "workspace": client.get("workspace", {}).get("name"),
+            "closed_at": None}
     if wclass.lower() in TERMINAL_CLASSES and pid:
-        cmd, cwd = terminal_info(pid)
-        snap["cwd"] = cwd
-        snap["foreground_cmd"] = cmd
-    elif pid:
-        snap["cwd"] = proc_readlink(f"/proc/{pid}/cwd")
-
+        snap["kind"] = "terminal"
+        snap.update(terminal_info(pid))
+    else:
+        snap["kind"] = "app"
+        snap["recipe"] = app_recipe(client) if pid else None
     return snap
+
+
+# ---------------------------------------------------------------------------
+# Stack file (shared with hypr-reopen-last, so writes are locked + atomic)
+# ---------------------------------------------------------------------------
+
+def push(snap):
+    snap["closed_at"] = time.time()
+    with open(LOCK_FILE.with_suffix(".stack.lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            stack = json.loads(STACK_FILE.read_text())
+        except (OSError, ValueError):
+            stack = []
+        stack.insert(0, snap)
+        tmp = STACK_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(stack[:STACK_MAX], indent=2))
+        os.replace(tmp, STACK_FILE)
 
 
 # ---------------------------------------------------------------------------
 # Event loop
 # ---------------------------------------------------------------------------
 
-def connect_socket():
+def get_clients():
+    try:
+        out = subprocess.run(["hyprctl", "-j", "clients"], capture_output=True,
+                             text=True, timeout=3).stdout
+        return {c["address"]: c for c in json.loads(out)}
+    except Exception:
+        return {}
+
+
+def connect():
     xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
-    path = f"{xdg}/hypr/{sig}/.socket2.sock"
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect(path)
-    return sock
+    sig = os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(f"{xdg}/hypr/{sig}/.socket2.sock")
+    s.settimeout(0.5)   # wake regularly to flush settled windows
+    return s
 
 
 def main():
-    registry = {}  # address (with 0x) -> snapshot dict
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("already running")
+        return
 
-    # Seed registry from windows already open when we start
-    for addr, client in get_clients().items():
-        registry[addr] = snapshot(client)
+    registry = {}      # "0x..." -> (client, snapshot)
+    dirty = {}         # "0x..." -> time it last changed
 
-    sock = connect_socket()
-    buf = ""
+    def refresh(addrs=None):
+        clients = get_clients()
+        for addr, c in clients.items():
+            if (addrs is None or addr in addrs) and not ignored(c):
+                registry[addr] = (c, snapshot(c))
+
+    refresh()
+    sock, buf, last_full = connect(), b"", time.monotonic()
 
     while True:
         try:
-            data = sock.recv(4096).decode("utf-8", errors="replace")
-        except OSError:
-            break
-        if not data:
-            break
+            data = sock.recv(65536)
+            if not data:
+                log("Hyprland socket closed, exiting")
+                return
+            buf += data
+        except socket.timeout:
+            pass
 
-        buf += data
-        while "\n" in buf:
-            line, buf = buf.split("\n", 1)
-            line = line.strip()
-            if ">>" not in line:
-                continue
-
-            event, payload = line.split(">>", 1)
-
-            # -- window opened: register it once it has settled ---------------
+        *lines, buf = buf.split(b"\n")
+        for raw in lines:
+            event, _, payload = raw.decode("utf-8", errors="replace").partition(">>")
             if event == "openwindow":
-                # payload: address,workspacename,class,title  (no 0x prefix)
-                addr = "0x" + payload.split(",")[0]
-                time.sleep(0.15)
-                clients = get_clients()
-                if addr in clients:
-                    registry[addr] = snapshot(clients[addr])
-
-            # -- focus changed: refresh the now-active window -----------------
-            elif event == "activewindow":
-                try:
-                    active = json.loads(hyprctl("-j", "activewindow"))
-                    addr = active.get("address", "")
-                    if addr:
-                        registry[addr] = snapshot(active)
-                except Exception:
-                    pass
-
-            # -- title changed: terminal likely changed its cwd or command ----
-            elif event == "windowtitle":
-                addr = "0x" + payload.strip()
-                clients = get_clients()
-                if addr in clients:
-                    registry[addr] = snapshot(clients[addr])
-
-            # -- window closed: persist the snapshot --------------------------
+                dirty["0x" + payload.split(",", 1)[0]] = time.monotonic()
+            elif event in ("windowtitlev2", "activewindowv2"):
+                addr = payload.split(",", 1)[0]
+                if addr:
+                    dirty["0x" + addr] = time.monotonic()
             elif event == "closewindow":
                 addr = "0x" + payload.strip()
-                if addr in registry:
-                    STATE_FILE.write_text(json.dumps(registry.pop(addr), indent=2))
+                dirty.pop(addr, None)
+                entry = registry.pop(addr, None)
+                if not entry:
+                    continue
+                client, snap = entry
+                # A dialog of an app that still has a same-class window open
+                # (save dialog, preferences) is not worth a reopen slot.
+                if any(c["pid"] == client["pid"] and c["class"] == client["class"]
+                       for c, _ in registry.values()):
+                    continue
+                push(snap)
+
+        now = time.monotonic()
+        settled = {a for a, t in dirty.items() if now - t >= SETTLE}
+        if settled:
+            for a in settled:
+                dirty.pop(a)
+            refresh(settled)
+        if now - last_full >= FULL_REFRESH:
+            refresh()
+            last_full = now
 
 
 if __name__ == "__main__":

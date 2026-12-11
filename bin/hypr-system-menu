@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # hypr-system-menu — SUPER+S: network profiles, waybar net-speed toggle, auto-sleep toggle, btrfs snapshots.
-# Styled with ~/.config/wofi/style-settings.css, which hypr-border-sync regenerates
-# from the active waybar theme, so this menu always matches the bar.
+# Drawn by ~/.local/bin/hypr-menu; its accent comes from ~/.config/hypr-menu/accent,
+# which hypr-border-sync rewrites from the active waybar theme, so it matches the bar.
 
-STYLE="$HOME/.config/wofi/style-settings.css"
 CONFIG="$HOME/.config/waybar/config.jsonc"
 NET_STATE="$HOME/.config/waybar/.net_shown"   # shared with hypr-settings-picker / theme picker
 
@@ -17,12 +16,11 @@ ICON_LIST=$''    # list
 ICON_SIGNAL=$''  # signal bars
 ICON_RELOAD=$''  # Font Awesome 6: rotate-right
 
-# NetworkManager profile names (`nmcli connection show`), edit to match yours.
-# name | icon | description  (two profiles on the same NIC: activating one replaces the other)
+# name | icon | description  (Home Ethernet + HPE Lab share enp0s31f6 → activating one replaces the other)
 PROFILES=(
     "Home Ethernet|$ICON_ETH|router · internet"
     "Home WiFi|$ICON_WIFI|USB dongle · internet"
-    "HPE Lab|$ICON_LAB|lab switch · offline"
+    "HPE Lab|$ICON_LAB|switch · 192.168.1.100 · offline"
 )
 
 # Auto-sleep toggle. hypridle suspends after 15 min idle (~/.config/hypr/hypridle.conf).
@@ -39,11 +37,25 @@ awake_pid() {  # succeeds (and prints the PID) if our inhibitor is running
     [ -n "$pid" ] && [ "$(cat /proc/"$pid"/comm 2>/dev/null)" = "systemd-inhibit" ] && echo "$pid"
 }
 
-wofi_menu() {  # $1 = prompt, $2 = height; stdin = entries
-    (sleep 0.3 && hyprctl dispatch focuswindow class:wofi >/dev/null 2>&1) &
-    wofi --dmenu --prompt "$1" --width 460 --height "$2" \
-         --cache-file /dev/null --style "$STYLE"
+stay_awake() {
+    awake_pid >/dev/null && return 0
+    # The child runs only after logind grants the inhibitor. Its parent owns the lock.
+    setsid systemd-inhibit --what=sleep --mode=block --who="Stay awake" \
+        --why="Auto sleep turned off from SUPER+S" \
+        bash -c 'printf "%s\n" "$PPID" > "$1" && exec sleep infinity' _ "$AWAKE_PID" >/dev/null 2>&1 &
+    local attempt
+    for attempt in {1..20}; do
+        awake_pid >/dev/null && return 0
+        sleep 0.1
+    done
+    notify-send -u critical -a power "Could not turn off auto sleep"
+    return 1
 }
+
+# Drawn by hypr-menu (GTK layer-shell popup): "──" header lines are titles that
+# can't be selected, hover follows the mouse, style picked via "Menu style…".
+menu_list()  { "$HOME/.local/bin/hypr-menu" --prompt "$1"; }           # stdin = entries
+menu_input() { "$HOME/.local/bin/hypr-menu" --input --prompt "$1"; }   # prints typed text
 
 # ── Build menu ────────────────────────────────────────────────────────────────
 active=$(nmcli -g NAME connection show --active)
@@ -56,6 +68,8 @@ for entry in "${PROFILES[@]}"; do
 done
 menu+="  $ICON_SIGNAL  Pin strongest WiFi node   ·  scan mesh, re-pin\n"
 menu+="  $ICON_GEAR  Network settings…\n"
+ICON_PHONE=$''   # Font Awesome 6: mobile-screen
+menu+="  $ICON_PHONE  Connect phones (adb)   ·  S20 FE + Mi A3 over Wi-Fi\n"
 
 menu+="── Waybar ──────────────────────────────\n"
 if [ -f "$NET_STATE" ]; then
@@ -64,21 +78,48 @@ else
     menu+="  $ICON_GAUGE  Network speeds: OFF — show\n"
 fi
 menu+="  $ICON_RELOAD  Restart waybar   ·  fixes missing/off-screen bar\n"
+ICON_PALETTE=$''   # Font Awesome 6: palette
+ICON_MONITOR=$''   # Font Awesome 6: desktop
+menu+="  $ICON_MONITOR  Displays…   ·  layout, orientation, resolution\n"
+menu+="  $ICON_PALETTE  Menu style…   ·  $(cat "$HOME/.config/hypr-menu/style" 2>/dev/null || echo flat)\n"
 
 menu+="── Power ───────────────────────────────\n"
+menu+="  $ICON_POWER  Remote access mode   ·  lock, turn off displays, stay awake for SSH\n"
 if awake_pid >/dev/null; then
     menu+="  $ICON_POWER  Auto sleep: OFF (stay awake) — re-enable\n"
 else
     menu+="  $ICON_POWER  Auto sleep: ON (15 min) — turn off\n"
 fi
 
+# Headless Claude Code runs (~/.local/bin/run-agent, menus in hypr-agent-menu)
+ICON_ROBOT=$''   # Font Awesome 6: robot
+ICON_TASKS=$''   # Font Awesome 6: list-check
+n_active=$(systemctl --user list-units --state=active --plain --no-legend 'run-agent@*' 2>/dev/null | wc -l)
+menu+="── Claude (headless) ───────────────────\n"
+menu+="  $ICON_ROBOT  Start headless Claude run…   ·  task, folder, stop time\n"
+menu+="  $ICON_TASKS  Claude runs…   ·  $n_active running\n"
+
 menu+="── Snapshots (btrfs / snapper) ─────────\n"
 menu+="  $ICON_CAM  Save snapshot now   ·  / and /home…\n"
 menu+="  $ICON_LIST  List snapshots   ·  / and /home"
 
-chosen=$(printf "%b" "$menu" | wofi_menu "  System" 490)
+chosen=$(printf "%b" "$menu" | menu_list "System")
 [ -z "$chosen" ] && exit 0
-[[ "$chosen" == "──"* ]] && exit 0
+
+if [[ "$chosen" == *"Displays…"* ]]; then
+    exec "$HOME/.local/bin/hypr-displays"
+fi
+
+if [[ "$chosen" == *"Start headless Claude run…"* ]]; then
+    exec "$HOME/.local/bin/hypr-agent-menu" new
+fi
+if [[ "$chosen" == *"Claude runs…"* ]]; then
+    exec "$HOME/.local/bin/hypr-agent-menu" runs
+fi
+
+if [[ "$chosen" == *"Menu style…"* ]]; then
+    exec "$HOME/.local/bin/hypr-menu" --pick-style --prompt "Menu style"
+fi
 
 # ── Network profiles ──────────────────────────────────────────────────────────
 for entry in "${PROFILES[@]}"; do
@@ -97,6 +138,10 @@ done
 if [[ "$chosen" == *"Pin strongest WiFi node"* ]]; then
     notify-send -a network "WiFi" "Scanning mesh nodes…"
     exec "$HOME/.local/bin/wifi-pin-strongest"
+fi
+
+if [[ "$chosen" == *"Connect phones (adb)"* ]]; then
+    exec "$HOME/.local/bin/phones-adb"   # pairs a phone showing its code, then connects both
 fi
 
 if [[ "$chosen" == *"Network settings"* ]]; then
@@ -126,15 +171,25 @@ if [[ "$chosen" == *"Restart waybar"* ]]; then
 fi
 
 # ── Auto-sleep toggle ─────────────────────────────────────────────────────────
+if [[ "$chosen" == *"Remote access mode"* ]]; then
+    stay_awake || exit 1
+    if ! pgrep -u "$UID" -x hyprlock >/dev/null; then
+        setsid -f hyprlock --grace 0 >/dev/null 2>&1
+    fi
+    sleep 1
+    if ! pgrep -u "$UID" -x hyprlock >/dev/null; then
+        notify-send -u critical -a power "Could not lock the desktop" "Auto sleep is off. Displays are still on."
+        exit 1
+    fi
+    exec hyprctl eval 'hl.dispatch(hl.dsp.dpms({ action = "off" }))'
+fi
+
 if [[ "$chosen" == *"Auto sleep:"* ]]; then
     if pid=$(awake_pid); then
         kill "$pid"; rm -f "$AWAKE_PID"
         notify-send -a power "Auto sleep ON" "Locks at 14 min, suspends at 15 min idle again"
     else
-        # setsid: own session, so it outlives this menu script
-        setsid systemd-inhibit --what=sleep --mode=block --who="Stay awake" \
-            --why="Auto sleep turned off from SUPER+S" sleep infinity >/dev/null 2>&1 &
-        echo $! > "$AWAKE_PID"
+        stay_awake || exit 1
         notify-send -a power "Auto sleep OFF" "No idle lock or suspend until re-enabled or reboot"
     fi
     exit 0
@@ -152,7 +207,7 @@ fi
 SNAP_CONFIGS=(root home)
 
 if [[ "$chosen" == *"Save snapshot"* ]]; then
-    desc=$(printf "" | wofi_menu "  Snapshot description (Enter)" 60)
+    desc=$(menu_input "Snapshot description (Enter)")
     [ -z "$desc" ] && exit 0
     saved=(); need_sudo=()
     for cfg in "${SNAP_CONFIGS[@]}"; do

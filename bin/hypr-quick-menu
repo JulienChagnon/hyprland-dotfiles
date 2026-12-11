@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# hypr-quick-menu: small context menu that opens at the mouse cursor.
+# Triggered by right-click inside kitty (kitty.conf mouse_map) and by
+# SUPER + middle-click anywhere (hyprland.lua). Screenshots, screen recording,
+# app launchers and the existing system/power menus.
+# Drawn by hypr-menu (same style and accent as SUPER+S).
+
+BIN="$HOME/.local/bin"
+REC_DIR="$HOME/Videos/Recordings"
+
+# Font Awesome 6 Free (solid) glyphs
+I_STOP=$''; I_VIDEO=$''; I_DESKTOP=$''; I_CROP=$''
+I_WINDOW=$''; I_CAMERA=$''; I_SEARCH=$''
+I_TERM=$''; I_GEAR=$''; I_POWER=$''
+
+# ── Menu entries ("──" lines are headers, never selectable) ──────────────────
+menu="── Capture\n"
+if pgrep -x wf-recorder >/dev/null; then
+    menu+="$I_STOP  Stop recording\n"
+else
+    menu+="$I_VIDEO  Record region\n$I_DESKTOP  Record screen\n"
+fi
+menu+="$I_CROP  Screenshot region\n$I_WINDOW  Screenshot window\n$I_CAMERA  Screenshot screen\n"
+menu+="── Launch\n"
+menu+="$I_SEARCH  Search apps\n$I_TERM  Terminal\n"
+menu+="── System\n"
+menu+="$I_GEAR  System menu\n$I_POWER  Power menu"
+
+chosen=$(printf "%b" "$menu" | "$BIN/hypr-menu" --at-cursor) || exit 0
+
+# Let the menu surface unmap before grim/slurp look at the screen.
+sleep 0.15
+
+need_recorder() {
+    command -v wf-recorder >/dev/null && return 0
+    notify-send -u critical -a recorder "wf-recorder not installed" "sudo dnf install wf-recorder"
+    exit 1
+}
+
+start_recording() {  # $@ = extra wf-recorder args (e.g. -g "geometry")
+    need_recorder
+    mkdir -p "$REC_DIR"
+    local file="$REC_DIR/rec-$(date +%Y%m%d-%H%M%S).mp4"
+    setsid -f wf-recorder "$@" -f "$file" >/dev/null 2>&1
+    notify-send -a recorder "Recording" "Right-click or SUPER+middle-click, then Stop recording"
+}
+
+case "$chosen" in
+    *"Stop recording")
+        pkill -INT -x wf-recorder            # SIGINT lets it finalise the mp4 container
+        notify-send -a recorder "Recording saved" "$REC_DIR" ;;
+    *"Record region")
+        geom=$(slurp) || exit 0
+        start_recording -g "$geom" ;;
+    *"Record screen")
+        start_recording ;;
+    *"Screenshot region")
+        geom=$(slurp) || exit 0
+        grim -g "$geom" - | satty --filename - ;;
+    *"Screenshot window")
+        geom=$(hyprctl activewindow -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print("%d,%d %dx%d" % (*d["at"], *d["size"]))')
+        grim -g "$geom" - | satty --filename - ;;
+    *"Screenshot screen")
+        grim - | satty --filename - ;;
+    *"Search apps")  setsid -f wofi --show drun ;;
+    *"Terminal")     setsid -f kitty ;;
+    *"System menu")  setsid -f "$BIN/hypr-system-menu" ;;
+    *"Power menu")   setsid -f "$BIN/hypr-power-menu" ;;
+esac

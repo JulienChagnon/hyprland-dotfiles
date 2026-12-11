@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""hypr-menu: dmenu-style popup menu for Hyprland (GTK3 + gtk-layer-shell).
+
+Replaces wofi for hypr-quick-menu and hypr-system-menu.
+  stdin   one entry per line. Lines starting with "──" are section headers:
+          shown as titles, never selectable or highlighted.
+          "Name   ·  detail" shows the detail dimmed on the right.
+          "Name<US>icon:/path/to/image" (US = \\x1f, bash $'\\x1f') shows that image on the
+          left, scaled to cover --icon-size and centre-cropped (thumbnails are cached).
+  stdout  the chosen line, exactly as it was given minus any <US>icon part.
+  exit 1  cancelled (Esc, click outside, or same menu triggered again).
+
+Options
+  --prompt TEXT    title at the top
+  --at-cursor      open at the mouse pointer (context menu) instead of centred
+  --input          text entry instead of a list; prints what was typed
+  --pick-style     list the styles, preview each live on hover, save the pick
+  --style NAME     force a style for this run
+  --icon-size WxH  size of line images (default 20x20)
+
+Style is stored in ~/.config/hypr-menu/style. The single accent colour comes from
+~/.config/hypr-menu/accent ("r, g, b"), written by hypr-border-sync whenever the
+waybar theme changes, so every menu matches the bar.
+"""
+import argparse, hashlib, json, os, signal, subprocess, sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, GtkLayerShell
+
+US = "\x1f"
+THUMBS = os.path.expanduser("~/.cache/hypr-menu/thumbs")
+
+CFG_DIR = os.path.expanduser("~/.config/hypr-menu")
+STYLE_FILE = os.path.join(CFG_DIR, "style")
+ACCENT_FILE = os.path.join(CFG_DIR, "accent")
+PIDFILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "hypr-menu.pid")
+SEP = "   ·  "
+
+# ── Styles ────────────────────────────────────────────────────────────────────
+# Shared base: waybar's background (28,28,32) and font; only the accent varies.
+BASE = """
+window { background: transparent; }
+* { font-family: "Noto Sans Mono", "Font Awesome 6 Free"; font-size: 13px; }
+#menu { background-color: rgba(28, 28, 32, 0.97); padding: 6px; min-width: 260px; }
+#title { color: #e0e0e0; font-weight: bold; padding: 6px 10px 8px 10px; }
+.header { color: rgba(@A@, 0.75); font-size: 10px; font-weight: bold;
+          padding: 10px 10px 3px 10px; }
+.header.first { padding-top: 2px; }
+.item { padding: 6px 10px; color: #d8d8dc; }
+.item .detail { color: rgba(255, 255, 255, 0.38); margin-left: 24px; }
+.viewrow { padding: 3px 10px; color: #d8d8dc; min-width: 250px; }
+.key { background-color: rgba(255, 255, 255, 0.06); color: #ececf0; font-size: 11px;
+       border: 1px solid rgba(255, 255, 255, 0.10); border-bottom: 2px solid rgba(255, 255, 255, 0.14);
+       border-radius: 5px; padding: 0 6px; min-height: 18px; }
+#hint { color: rgba(255, 255, 255, 0.30); font-size: 11px; padding: 8px 10px 2px 10px; }
+entry { background: rgba(255,255,255,0.06); color: #e0e0e0; border: none;
+        box-shadow: none; padding: 6px 10px; margin: 2px 4px 4px 4px; caret-color: rgb(@A@); }
+"""
+
+STYLES = {
+    # Plain panel, soft accent wash behind the hovered row.
+    "flat": """
+#menu { border-radius: 8px; }
+.item { border-radius: 6px; }
+.item.selected { background-color: rgba(@A@, 0.16); color: #ffffff; }
+entry { border-radius: 6px; }
+""",
+    # Thin accent frame around the panel, hovered row framed the same way.
+    "outline": """
+#menu { border-radius: 10px; border: 1px solid rgba(@A@, 0.45); }
+.item { border-radius: 6px; border: 1px solid transparent; }
+.item.selected { border-color: rgba(@A@, 0.70); color: #ffffff; }
+entry { border-radius: 6px; border: 1px solid rgba(@A@, 0.35); }
+""",
+    # Accent bar on the left of the hovered row, square corners like the bar.
+    "bar": """
+#menu { border-radius: 4px; border-bottom: 2px solid #2a2a30; }
+.item { border-left: 3px solid transparent; border-radius: 0; }
+.item.selected { border-left-color: rgb(@A@); background-color: rgba(255,255,255,0.05); color: #ffffff; }
+entry { border-radius: 0; border-bottom: 2px solid rgb(@A@); }
+""",
+    # Waybar's active-workspace look: accent underline under the hovered row.
+    "underline": """
+#menu { border-radius: 6px; }
+.item { border-bottom: 2px solid transparent; border-radius: 4px 4px 0 0; }
+.item.selected { border-bottom-color: rgb(@A@); background-color: rgba(255,255,255,0.04); color: #ffffff; }
+entry { border-radius: 4px 4px 0 0; border-bottom: 2px solid rgba(@A@, 0.6); }
+""",
+    # Hovered row filled with the accent, dark text on it.
+    "solid": """
+#menu { border-radius: 12px; }
+.item { border-radius: 8px; }
+.item.selected { background-color: rgb(@A@); color: #141418; }
+.item.selected .detail { color: rgba(20, 20, 24, 0.65); }
+entry { border-radius: 8px; }
+""",
+}
+DEFAULT_STYLE = "flat"
+
+
+def read(path, default):
+    try:
+        return open(path).read().strip() or default
+    except OSError:
+        return default
+
+
+def css_for(style):
+    accent = read(ACCENT_FILE, "59, 130, 246")
+    return (BASE + STYLES.get(style, STYLES[DEFAULT_STYLE])).replace("@A@", accent)
+
+
+def focused_monitor():
+    """(x, y, width, height) of the focused monitor in logical (scaled) pixels."""
+    try:
+        m = next(m for m in json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"]))
+                 if m["focused"])
+        s = m["scale"]
+        return m["x"], m["y"], int(m["width"] / s), int(m["height"] / s)
+    except Exception:
+        return None
+
+
+def load_icon(path, w, h):
+    """Image scaled to cover w x h and centre-cropped. Big files (wallpapers) are cached
+    as small PNGs keyed by path, mtime and size, so the menu opens instantly next time."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    tag = hashlib.sha1(f"{path}|{st.st_mtime_ns}|{w}x{h}".encode()).hexdigest()
+    cached = os.path.join(THUMBS, tag + ".png")
+    try:
+        return GdkPixbuf.Pixbuf.new_from_file(cached)
+    except GLib.Error:
+        pass
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file(path)
+    except GLib.Error:
+        return None
+    pw, ph = pb.get_width(), pb.get_height()
+    s = max(w / pw, h / ph)
+    sw, sh = max(w, round(pw * s)), max(h, round(ph * s))
+    pb = pb.scale_simple(sw, sh, GdkPixbuf.InterpType.BILINEAR)
+    pb = pb.new_subpixbuf((sw - w) // 2, (sh - h) // 2, w, h)
+    if st.st_size > 64 * 1024:                       # only worth caching for big images
+        os.makedirs(THUMBS, exist_ok=True)
+        try:
+            pb.savev(cached, "png", [], [])
+        except GLib.Error:
+            pass
+    return pb
+
+
+def cursor_on_monitor():
+    """Pointer position relative to the focused monitor, in logical pixels."""
+    try:
+        cur = json.loads(subprocess.check_output(["hyprctl", "cursorpos", "-j"]))
+        mon = focused_monitor()
+        return cur["x"] - mon[0], cur["y"] - mon[1]
+    except Exception:
+        return None
+
+
+def single_instance():
+    """A second trigger while a menu is open closes it (toggle), like wofi did."""
+    try:
+        pid = int(open(PIDFILE).read())
+        os.kill(pid, signal.SIGTERM)
+        sys.exit(1)
+    except (OSError, ValueError):
+        pass
+    open(PIDFILE, "w").write(str(os.getpid()))
+
+
+class Menu(Gtk.Window):
+    def __init__(self, args, lines):
+        super().__init__()
+        self.args, self.result = args, None
+        self.items, self.sel = [], -1
+        self.pressed = None          # item index the button went down on
+        self.style = args.style or read(STYLE_FILE, DEFAULT_STYLE)
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), self.css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.apply_style(self.style)
+
+        # Full-monitor transparent overlay: the menu sits on it at (x, y), a click on
+        # the empty part closes the menu, and the keyboard is ours until it closes.
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_namespace(self, "hypr-menu")
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM,
+                     GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(self, edge, True)
+        GtkLayerShell.set_exclusive_zone(self, -1)   # cover waybar too
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        visual = self.get_screen().get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        backdrop = Gtk.EventBox()
+        backdrop.set_visible_window(False)
+        backdrop.connect("button-release-event", self.on_backdrop)
+        self.add(backdrop)
+
+        self.menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, name="menu")
+        # Swallow clicks on the panel's padding so they don't reach the backdrop.
+        panel = Gtk.EventBox()
+        panel.set_visible_window(False)
+        # (In view mode a click anywhere, panel included, closes it.)
+        panel.connect("button-release-event",
+                      lambda *_: self.finish(None) if self.args.view else True)
+        panel.add(self.menu)
+        backdrop.add(panel)
+        self.panel = panel
+
+        if args.prompt:
+            self.menu.add(Gtk.Label(label=args.prompt, name="title", xalign=0))
+        if args.input:
+            self.entry = Gtk.Entry()
+            self.entry.connect("activate", lambda e: self.finish(e.get_text()))
+            self.menu.add(self.entry)
+        else:
+            # Rows live in a scroller that grows to its content, capped to the screen,
+            # so a long list (many wallpapers) scrolls instead of running off-screen.
+            mon = focused_monitor()
+            self.scroll = Gtk.ScrolledWindow()
+            self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self.scroll.set_propagate_natural_height(True)
+            self.scroll.set_max_content_height((mon[3] if mon else 1080) - 120)
+            self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.scroll.add(self.rows)
+            self.menu.add(self.scroll)
+            self.build(lines)
+        if args.hint:
+            self.menu.add(Gtk.Label(label=args.hint, name="hint", xalign=0))
+
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", Gtk.main_quit)
+        self.place()
+        self.show_all()
+        if self.items:
+            self.select(0)              # Enter works straight away, like wofi
+
+    # ── list building ─────────────────────────────────────────────────────────
+    def build(self, lines):
+        # Group into sections (header + its rows) so sections can flow into columns.
+        sections, cur = [], [None, []]
+        for line in lines:
+            if not line.strip():
+                continue
+            if line.lstrip().startswith("──"):
+                if cur[0] is not None or cur[1]:
+                    sections.append(cur)
+                cur = [line.replace("─", "").strip(), []]
+            else:
+                cur[1].append(line)
+        if cur[0] is not None or cur[1]:
+            sections.append(cur)
+
+        ncol = max(1, self.args.columns)
+        if ncol == 1:
+            cols = [self.rows]
+        else:
+            hb = Gtk.Box(spacing=22)
+            self.rows.add(hb)
+            cols = []
+            for _ in range(ncol):
+                c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                c.set_valign(Gtk.Align.START)
+                hb.pack_start(c, True, True, 0)
+                cols.append(c)
+        # Fill columns in order, moving on once a column holds its share of the rows;
+        # a section is never split across two columns.
+        target = sum(len(items) + 1 for _, items in sections) / ncol
+        ci, filled = 0, 0
+        for title, items in sections:
+            size = len(items) + 1
+            if filled and filled + size / 2 > target and ci < ncol - 1:
+                ci, filled = ci + 1, 0
+            col = cols[ci]
+            if title is not None:
+                lbl = Gtk.Label(label=title.upper(), xalign=0)
+                lbl.get_style_context().add_class("header")
+                if not col.get_children():
+                    lbl.get_style_context().add_class("first")
+                col.add(lbl)
+            for line in items:
+                self.add_item(line, col)
+            filled += size
+
+    def add_item(self, line, parent):
+        idx = len(self.items)
+        line, _, meta = line.partition(US)
+        main, _, detail = line.strip().partition(SEP)
+        row = Gtk.Box(spacing=10)
+        if self.args.view:
+            # Read-only row (cheatsheet): no hover, detail drawn as key caps.
+            row.get_style_context().add_class("viewrow")   # not "view": a GTK theme class (white)
+            row.pack_start(Gtk.Label(label=main, xalign=0), True, True, 0)
+            caps = Gtk.Box(spacing=4)
+            for k in (t.strip() for t in detail.split("+")):
+                if k:
+                    cap = Gtk.Label(label=k)
+                    cap.get_style_context().add_class("key")
+                    caps.add(cap)
+            row.pack_end(caps, False, False, 0)
+            parent.add(row)
+            return
+        row.get_style_context().add_class("item")
+        if meta.startswith("icon:"):
+            if self.args.icon_size is None:
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file(meta[5:])
+                except GLib.Error:
+                    pb = None
+            else:
+                pb = load_icon(meta[5:], *self.args.icon_size)
+            if pb:
+                img = Gtk.Image.new_from_pixbuf(pb)
+                img.get_style_context().add_class("icon")
+                row.pack_start(img, False, False, 0)
+        row.pack_start(Gtk.Label(label=main, xalign=0), True, True, 0)
+        if detail:
+            d = Gtk.Label(label=detail, xalign=1)
+            d.get_style_context().add_class("detail")
+            row.pack_end(d, False, False, 0)
+        ev = Gtk.EventBox()
+        ev.set_visible_window(False)
+        ev.add(row)
+        # Mouse tracking: hovering a row selects it, exactly like the arrow keys do.
+        ev.connect("enter-notify-event", lambda *_: self.select(idx))
+        ev.connect("button-press-event", lambda *_: setattr(self, "pressed", idx))
+        ev.connect("button-release-event", lambda w, e: self.on_release(idx))
+        parent.add(ev)
+        self.items.append((line, row))
+
+    # ── selection ─────────────────────────────────────────────────────────────
+    def select(self, idx, scroll=False):
+        if not self.items:
+            return
+        idx %= len(self.items)
+        if self.sel >= 0:
+            self.items[self.sel][1].get_style_context().remove_class("selected")
+        self.sel = idx
+        row = self.items[idx][1]
+        row.get_style_context().add_class("selected")
+        if scroll:                      # keyboard moved off-screen: bring the row into view
+            a = row.get_parent().get_allocation()
+            self.scroll.get_vadjustment().clamp_page(a.y, a.y + a.height)
+        if self.args.pick_style:        # live preview of the hovered style
+            self.apply_style(self.items[idx][0].strip().split()[-1])
+
+    def on_release(self, idx):
+        # Only a full click (press + release on the same row) activates. The menu
+        # opens on a button *press*, so its release lands on whatever row is under
+        # the pointer; without this check it would fire that row instantly.
+        if self.pressed == idx:
+            self.finish(self.items[idx][0])
+        self.pressed = None
+        return True
+
+    def on_backdrop(self, w, e):
+        if self.pressed is None:        # a click that started outside the panel
+            self.finish(None)
+        self.pressed = None
+
+    def on_key(self, w, e):
+        k = e.keyval
+        if self.args.view:
+            # Any real key closes the cheatsheet. Modifiers alone are ignored, so pressing
+            # SUPER for SUPER+H reaches Hyprland, whose second launch closes this one.
+            if not e.is_modifier:
+                self.finish(None)
+            return True
+        if k == Gdk.KEY_Escape:
+            self.finish(None)
+        elif self.args.input:
+            return False
+        elif k in (Gdk.KEY_Down, Gdk.KEY_Tab, Gdk.KEY_j):
+            self.select(self.sel + 1, scroll=True)
+        elif k in (Gdk.KEY_Up, Gdk.KEY_ISO_Left_Tab, Gdk.KEY_k):
+            self.select(self.sel - 1 if self.sel >= 0 else -1, scroll=True)
+        elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and self.sel >= 0:
+            self.finish(self.items[self.sel][0])
+        return True
+
+    def apply_style(self, name):
+        self.css.load_from_data(css_for(name).encode())
+
+    # ── placement ─────────────────────────────────────────────────────────────
+    def place(self):
+        # The panel is pinned to the overlay's top-left corner and pushed into place
+        # with margins. Its natural size is known before it is shown (CSS is already
+        # loaded), so the position can be clamped to the monitor up front.
+        mon = focused_monitor()
+        W, H = (mon[2], mon[3]) if mon else (1920, 1080)
+        self.panel.show_all()
+        _, nat = self.panel.get_preferred_size()
+        w, h = nat.width, nat.height
+        pos = cursor_on_monitor() if self.args.at_cursor else None
+        if pos:
+            x, y = pos[0] + 2, pos[1] + 2            # just off the pointer tip
+            x, y = min(x, W - w - 4), min(y, H - h - 4)
+        else:
+            x, y = (W - w) // 2, (H - h) // 3        # a bit above centre
+        self.panel.set_halign(Gtk.Align.START)
+        self.panel.set_valign(Gtk.Align.START)
+        self.panel.set_margin_start(max(0, x))
+        self.panel.set_margin_top(max(0, y))
+
+    def finish(self, value):
+        if value is not None and self.args.pick_style:
+            os.makedirs(CFG_DIR, exist_ok=True)
+            open(STYLE_FILE, "w").write(value.strip().split()[-1] + "\n")
+        self.result = value
+        self.destroy()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--prompt")
+    p.add_argument("--at-cursor", action="store_true")
+    p.add_argument("--input", action="store_true")
+    p.add_argument("--pick-style", action="store_true")
+    p.add_argument("--style")
+    p.add_argument("--view", action="store_true",
+                   help="read-only (cheatsheet): no selection, details as key caps, any key closes")
+    p.add_argument("--columns", type=int, default=1, help="flow sections into N columns")
+    p.add_argument("--hint", help="small dimmed line under the list")
+    # "native" = show each image at its own pixel size (pre-rendered previews), no crop
+    p.add_argument("--icon-size", default="20x20",
+                   type=lambda s: None if s == "native" else tuple(int(v) for v in s.lower().split("x")))
+    args = p.parse_args()
+
+    if args.pick_style:
+        current = read(STYLE_FILE, DEFAULT_STYLE)
+        lines = ["── Menu style (hover to preview) ──"] + [
+            ("● " if s == current else "  ") + s for s in STYLES]
+    elif args.input:
+        lines = []
+    else:
+        lines = sys.stdin.read().splitlines()
+
+    single_instance()
+    # GLib's handler, not signal.signal: Python handlers only run between bytecodes,
+    # and while Gtk.main() blocks in C that could be never.
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_: Gtk.main_quit() or False)
+    except (ValueError, ImportError):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_: Gtk.main_quit() or False)
+    menu = Menu(args, lines)
+    if args.pick_style:                 # start the preview on the saved style
+        names = list(STYLES)
+        menu.select(names.index(current) if current in names else 0)
+    try:
+        Gtk.main()
+    finally:
+        try:
+            if int(open(PIDFILE).read()) == os.getpid():
+                os.remove(PIDFILE)
+        except (OSError, ValueError):
+            pass
+    if menu.result is None or (args.input and not menu.result):
+        sys.exit(1)
+    print(menu.result, flush=True)
+
+
+if __name__ == "__main__":
+    main()

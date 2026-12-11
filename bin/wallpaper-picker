@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Wallpaper picker — lists ~/Pictures/wallpapers/, shows in wofi, applies via hyprpaper
+# Wallpaper picker (SUPER+W): lists ~/Pictures/wallpapers/ with thumbnails in hypr-menu,
+# applies via hyprpaper
 
 WALLPAPER_DIR="$HOME/Pictures/wallpapers"
 VENDOR_LIB="/usr/libexec/hyprland/vendor/lib64"
@@ -14,80 +15,58 @@ if [ ${#files[@]} -eq 0 ]; then
     exit 1
 fi
 
-# Build display list (filenames only) and a lookup map
+# Build the rows (name without extension, ● on the current one, thumbnail after \x1f)
+# and a lookup map back to the path. hypr-menu scales/crops each image to 96x54 and
+# caches the thumbnail in ~/.cache/hypr-menu/thumbs, so only the first open is slow.
+current=$(awk -F'= *' '/^[[:space:]]*path[[:space:]]*=/ {print $2; exit}' "$HOME/.config/hypr/hyprpaper.conf")
 declare -A name_to_path
-display_list=""
+rows=()
 for f in "${files[@]}"; do
-    name=$(basename "$f")
+    name=$(basename "$f"); name="${name%.*}"
     name_to_path["$name"]="$f"
-    display_list+="$name\n"
+    mark=""; [ "$f" = "$current" ] && mark="  ●"
+    rows+=("$name$mark"$'\x1f'"icon:$f")
 done
 
-# Wofi doesn't always get focus when spawned via Hyprland exec — focus it after it opens
-(sleep 0.3 && hyprctl dispatch focuswindow class:wofi 2>/dev/null) &
-
-# Show wofi picker
-chosen=$(printf "%b" "$display_list" | wofi --dmenu \
-    --prompt "  Wallpaper" \
-    --width 560 \
-    --height 460 \
-    --cache-file /dev/null \
-    --style "$HOME/.config/wofi/style-wallpaper.css")
-
-[ -z "$chosen" ] && exit 0
+chosen=$(printf '%s\n' "${rows[@]}" | "$HOME/.local/bin/hypr-menu" --prompt "Wallpaper" --icon-size 96x54) || exit 0
+chosen="${chosen%  ●}"
 
 chosen_path="${name_to_path[$chosen]}"
 [ -z "$chosen_path" ] && exit 1
 
-# Ensure hyprpaper is running
-if ! pgrep -x hyprpaper > /dev/null; then
-    LD_LIBRARY_PATH="$VENDOR_LIB" hyprpaper &
-    sleep 1
-fi
+# Persist to hyprpaper.conf (hyprpaper 0.8+ block syntax: the old preload / "wallpaper = MON,PATH"
+# lines and the text socket commands are gone, so the config is the single source of truth).
+conf="$HOME/.config/hypr/hyprpaper.conf"
+cat > "$conf" <<EOF
+# hyprpaper configuration (0.8+ block syntax; preload and "wallpaper = MON,PATH" are gone)
+# Written by ~/.local/bin/wallpaper-picker (SUPER+W); edit the path there or here.
 
-# Find the hyprpaper socket
-HYPR_SOCK_DIR="/run/user/$(id -u)/hypr/${HYPRLAND_INSTANCE_SIGNATURE}"
-HYPRPAPER_SOCK="$HYPR_SOCK_DIR/.hyprpaper.sock"
-
-if [ ! -S "$HYPRPAPER_SOCK" ]; then
-    notify-send "Wallpaper Picker" "hyprpaper socket not found" 2>/dev/null || true
-    exit 1
-fi
-
-# Send IPC command to hyprpaper socket
-hyprpaper_ipc() {
-    python3 -c "
-import socket, sys
-sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-sock.connect('$HYPRPAPER_SOCK')
-sock.send(sys.argv[1].encode())
-print(sock.recv(1024).decode())
-sock.close()
-" "$1"
+wallpaper {
+    # empty = every monitor, including ones plugged in later
+    monitor =
+    path = $chosen_path
+    # cover = fill the screen, cropping the overflow (contain = letterbox)
+    fit_mode = cover
 }
 
-hyprpaper_ipc "preload $chosen_path"
+splash = false
+EOF
 
-# Apply to all monitors
-while IFS= read -r monitor; do
-    hyprpaper_ipc "wallpaper $monitor,$chosen_path"
-done < <(hyprctl monitors -j | jq -r '.[].name')
+# Restart hyprpaper so it reads the new file (a brief flash of the background colour).
+pkill -x hyprpaper
+for _ in $(seq 1 20); do pgrep -x hyprpaper >/dev/null || break; sleep 0.1; done
+setsid -f hyprpaper >/dev/null 2>&1
 
-# Persist to hyprpaper.conf so it survives restarts
-conf="$HOME/.config/hypr/hyprpaper.conf"
-{
-    echo "# hyprpaper configuration"
-    echo "# Docs: https://github.com/hyprwm/hyprpaper"
-    echo ""
-    echo "preload = $chosen_path"
-    echo ""
-    echo "wallpaper = ,$chosen_path"
-    echo ""
-    echo "splash = false"
-} > "$conf"
-
-# Sync hyprlock.conf so the lockscreen background always matches the wallpaper
+# Sync hyprlock.conf so the lockscreen background matches the wallpaper. Only the "path =" line
+# inside the background { } block is replaced (other widgets may have their own path), written to a
+# temporary file and moved over the original.
 hyprlock_conf="$HOME/.config/hypr/hyprlock.conf"
 if [ -f "$hyprlock_conf" ]; then
-    sed -i "s|^\s*path = .*|    path = $chosen_path|" "$hyprlock_conf"
+    tmp=$(mktemp "$hyprlock_conf.XXXXXX")
+    awk -v p="$chosen_path" '
+        /^[[:space:]]*background[[:space:]]*\{/ { inbg = 1 }
+        inbg && /^[[:space:]]*path[[:space:]]*=/ { print "    path = " p; next }
+        inbg && /\}/ { inbg = 0 }
+        { print }
+    ' "$hyprlock_conf" > "$tmp" && mv "$tmp" "$hyprlock_conf"
 fi

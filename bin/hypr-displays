@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""hypr-displays: Windows-style display settings for Hyprland.
+
+  hypr-displays           settings menu (SUPER+SHIFT+P, right-click > Displays, SUPER+S)
+  hypr-displays --apply   write the rules for the screens connected right now, reload if changed
+  hypr-displays --watch   started at login: re-runs --apply whenever a screen is plugged/unplugged
+
+Like Windows, settings are remembered per combination of screens ("topology"):
+layout (extend / duplicate / only one), which screen is main, and where each other
+screen sits. Resolution, scale and orientation are remembered per screen. A combination
+never seen before gets a sane default: extend, new screens to the right of the main one.
+
+Source of truth: ~/.config/hypr/displays.json. Generated from it: ~/.config/hypr/displays.lua,
+which hyprland.lua loads, so the layout also holds at boot before this script runs.
+The OpenVRX converter (MACROSILICON) is left alone: hyprland.lua has a fixed rule for it.
+"""
+import json, os, re, socket, subprocess, sys, time
+
+HYPR_DIR = os.path.expanduser("~/.config/hypr")
+STATE = os.path.join(HYPR_DIR, "displays.json")
+LUA = os.path.join(HYPR_DIR, "displays.lua")
+MENU = os.path.expanduser("~/.local/bin/hypr-menu")
+WAYBAR_RESTART = os.path.expanduser("~/.local/bin/waybar-restart")
+IGNORE = ("MACROSILICON",)            # bench converter, fixed rule in hyprland.lua
+CONFIRM_SECONDS = 15
+SEP = "   ·  "
+
+ORIENT = {0: "Landscape", 1: "Portrait (90°)", 2: "Landscape flipped (180°)", 3: "Portrait flipped (270°)"}
+SCALES = [1, 1.25, 1.5, 2]            # values that divide 1080p/1440p/4K into whole pixels
+SIDES = ["right", "left", "above", "below"]
+
+
+# ── Hyprland queries ──────────────────────────────────────────────────────────
+def hyprctl(*args):
+    return subprocess.run(["hyprctl", *args], capture_output=True, text=True).stdout
+
+
+def connected():
+    """All connected screens, including disabled ones ("monitors all"), minus the converter."""
+    mons = json.loads(hyprctl("monitors", "all", "-j") or "[]")
+    return [m for m in mons if not any(s in m["description"] for s in IGNORE)]
+
+
+def key(m):
+    return "desc:" + m["description"]
+
+
+def label(m):
+    return f'{m["model"] or m["description"]} ({m["name"]})'
+
+
+def host_main():
+    try:
+        return re.search(r'main_monitor\s*=\s*"([^"]+)"', open(os.path.join(HYPR_DIR, "host.lua")).read()).group(1)
+    except (OSError, AttributeError):
+        return None
+
+
+# ── State ─────────────────────────────────────────────────────────────────────
+def load():
+    try:
+        st = json.load(open(STATE))
+    except (OSError, ValueError):
+        st = {}
+    st.setdefault("monitors", {})       # per screen: mode, scale, transform
+    st.setdefault("profiles", {})       # per topology: layout, only, main, side
+    return st
+
+
+def save(st):
+    json.dump(st, open(STATE, "w"), indent=2)
+
+
+def topology(mons):
+    return "|".join(sorted(key(m) for m in mons))
+
+
+def profile(st, mons):
+    """The saved profile for this set of screens, filled with defaults where missing."""
+    keys = [key(m) for m in mons]
+    p = dict(st["profiles"].get(topology(mons), {}))
+    if p.get("main") not in keys:
+        hm = host_main()
+        leftmost = min(mons, key=lambda m: (m["disabled"], m["x"], m["y"]))
+        p["main"] = hm if hm in keys else key(leftmost)
+    p.setdefault("layout", "extend")
+    if p["layout"] == "only" and p.get("only") not in keys:
+        p["layout"] = "extend"
+    p.setdefault("side", {})
+    return p
+
+
+# ── Rule generation ───────────────────────────────────────────────────────────
+def parse_mode(s):
+    w, h = re.match(r"(\d+)x(\d+)", s).groups()
+    return int(w), int(h)
+
+
+def settings(st, m):
+    cfg = st["monitors"].get(key(m), {})
+    mode = cfg.get("mode")                            # e.g. "1920x1080@60.00", None = preferred
+    scale = cfg.get("scale") or (m["scale"] if not m["disabled"] and m["scale"] else 1)
+    transform = cfg.get("transform", 0)
+    if mode:
+        w, h = parse_mode(mode)
+    elif not m["disabled"] and m["width"]:
+        w, h = m["width"], m["height"]
+    else:
+        w, h = parse_mode(m["availableModes"][0]) if m["availableModes"] else (1920, 1080)
+    lw, lh = round(w / scale), round(h / scale)      # positions use the scaled size...
+    if transform % 2:
+        lw, lh = lh, lw                               # ...rotated too (docs: "Monitors")
+    return mode or "preferred", scale, transform, lw, lh
+
+
+def build(st, mons):
+    p = profile(st, mons)
+    by_key = {key(m): m for m in mons}
+    main = by_key[p["main"]]
+    rules, pos = [], {}
+    sizes = {k: settings(st, m) for k, m in by_key.items()}
+
+    if p["layout"] == "extend":
+        mw, mh = sizes[p["main"]][3:5]
+        right, left, top, bottom = mw, 0, 0, mh
+        pos[p["main"]] = (0, 0)
+        for k in sorted(by_key, key=lambda k: by_key[k]["x"]):
+            if k == p["main"]:
+                continue
+            w, h = sizes[k][3:5]
+            side = p["side"].get(k, "right")
+            if side == "right":
+                pos[k] = (right, 0); right += w
+            elif side == "left":
+                left -= w; pos[k] = (left, 0)
+            elif side == "above":
+                top -= h; pos[k] = (0, top)
+            else:
+                pos[k] = (0, bottom); bottom += h
+        dx, dy = -min(x for x, _ in pos.values()), -min(y for _, y in pos.values())
+        pos = {k: (x + dx, y + dy) for k, (x, y) in pos.items()}   # no negative coordinates
+
+    for k, m in by_key.items():
+        mode, scale, transform, _, _ = sizes[k]
+        r = {"output": k, "mode": mode, "scale": scale, "transform": transform}
+        if p["layout"] == "extend":
+            r["position"] = "%dx%d" % pos[k]
+        elif p["layout"] == "only":
+            if k == p["only"]:
+                r["position"] = "0x0"
+            else:
+                r = {"output": k, "disabled": True}
+        else:                                          # duplicate: everything shows the main screen
+            r["position"] = "0x0"
+            if k != p["main"]:
+                r["mirror"] = main["name"]             # mirror takes the port name (docs)
+        rules.append(r)
+    main_key = p["only"] if p["layout"] == "only" else p["main"]
+    if p["layout"] == "extend":
+        right_edge = max(pos[k][0] + sizes[k][3] for k in by_key)
+    else:
+        right_edge = sizes[main_key][3]
+    return rules, main_key, right_edge
+
+
+def lua_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    return json.dumps(v)                               # a JSON string is a valid Lua string here
+
+
+def write_lua(rules, main_key, right_edge):
+    out = ["-- Generated by ~/.local/bin/hypr-displays from displays.json. Do not edit by hand:",
+           "-- use the Displays menu (SUPER+SHIFT+P). Loaded by hyprland.lua.",
+           "return {",
+           f"    main_monitor = {lua_value(main_key)},",
+           f"    right_edge = {right_edge},   -- the OpenVRX converter goes here",
+           "    monitors = {"]
+    for r in rules:
+        fields = ", ".join(f"{k} = {lua_value(v)}" for k, v in r.items())
+        out.append(f"        {{ {fields} }},")
+    out += ["    },", "}", ""]
+    text = "\n".join(out)
+    try:
+        if open(LUA).read() == text:
+            return False
+    except OSError:
+        pass
+    open(LUA, "w").write(text)
+    return True
+
+
+def apply(st=None, force=False):
+    st = st or load()
+    mons = connected()
+    if not mons:
+        return False
+    changed = write_lua(*build(st, mons))
+    if changed or force:
+        hyprctl("reload")
+        time.sleep(1.0)                                # let outputs settle before rebuilding the bar
+        subprocess.run([WAYBAR_RESTART], capture_output=True)
+    return changed
+
+
+# ── Menu ──────────────────────────────────────────────────────────────────────
+def menu(prompt, entries, timeout=None):
+    """entries: list of (line, value). Header lines ("── ...") have value None."""
+    try:
+        r = subprocess.run([MENU, "--prompt", prompt], input="\n".join(l for l, _ in entries),
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    if r.returncode != 0:
+        return None
+    chosen = r.stdout.rstrip("\n")
+    return next((v for l, v in entries if l == chosen), None)
+
+
+def mark(on):
+    return "● " if on else "  "
+
+
+def change(st, mutate):
+    """Apply a change, then ask to keep it; no answer within 15 s reverts (like Windows)."""
+    before = json.loads(json.dumps(st))
+    mutate(st)
+    save(st)
+    apply(st)
+    answer = menu(f"Keep these display settings? Reverts in {CONFIRM_SECONDS} s",
+                  [("  Keep changes", "keep"), ("  Revert", "revert")], timeout=CONFIRM_SECONDS)
+    if answer != "keep":
+        st.clear(); st.update(before)
+        save(st)
+        apply(st)
+
+
+def main_menu():
+    while True:
+        st = load()
+        mons = connected()
+        if not mons:
+            return
+        p = profile(st, mons)
+        by_key = {key(m): m for m in mons}
+        e = []
+        if len(mons) > 1:
+            e.append(("── Multiple displays", None))
+            e.append((mark(p["layout"] == "extend") + "Extend these displays", ("layout", "extend", None)))
+            e.append((mark(p["layout"] == "duplicate") + "Duplicate these displays", ("layout", "duplicate", None)))
+            for k, m in by_key.items():
+                on = p["layout"] == "only" and p.get("only") == k
+                e.append((mark(on) + f"Show only on {label(m)}", ("layout", "only", k)))
+            if p["layout"] == "extend":
+                e.append(("── Arrangement", None))
+                for k, m in by_key.items():
+                    if k != p["main"]:
+                        side = p["side"].get(k, "right")
+                        e.append((f"  {label(m)}{SEP}{side} of main", ("side", k)))
+        for i, (k, m) in enumerate(by_key.items()):
+            # Rows read the same for every screen; hypr-menu returns the line text, so a
+            # different number of zero-width spaces per screen keeps them distinct, invisibly.
+            tag = "​" * (i + 1)
+            mode, scale, transform, _, _ = settings(st, m)
+            title = label(m) + ("  (main)" if k == p["main"] and len(mons) > 1 else "")
+            if m["disabled"]:
+                title += "  (off)"
+            e.append((f"── {title}", None))
+            e.append((f"  Orientation{tag}{SEP}{ORIENT.get(transform, transform)}", ("orient", k)))
+            e.append((f"  Resolution{tag}{SEP}{'Automatic' if mode == 'preferred' else mode}", ("res", k)))
+            e.append((f"  Scale{tag}{SEP}{int(scale * 100)} %", ("scale", k)))
+            if len(mons) > 1 and k != p["main"]:
+                e.append((f"  Make this my main display{tag}", ("main", k)))
+        e.append(("── Reset", None))
+        e.append(("  Reset these screens to automatic", ("reset", None)))
+
+        v = menu("Displays", e)
+        if v is None:
+            return
+        topo = topology(mons)
+        prof = lambda s: s["profiles"].setdefault(topo, {})
+
+        if v[0] == "layout":
+            def f(s, layout=v[1], only=v[2]):
+                prof(s)["layout"] = layout
+                if only:
+                    prof(s)["only"] = only
+                prof(s).setdefault("main", p["main"])
+            change(st, f)
+        elif v[0] == "side":
+            k = v[1]
+            cur = p["side"].get(k, "right")
+            s_ = menu(f"Place {label(by_key[k])}",
+                      [(mark(sd == cur) + f"{sd.capitalize()} of the main display", sd) for sd in SIDES])
+            if s_:
+                change(st, lambda s: (prof(s).setdefault("main", p["main"]),
+                                      prof(s).setdefault("side", {}).__setitem__(k, s_)))
+        elif v[0] == "orient":
+            k = v[1]
+            cur = settings(st, by_key[k])[2]
+            t = menu("Orientation", [(mark(n == cur) + name, n) for n, name in ORIENT.items()])
+            if t is not None:
+                change(st, lambda s: s["monitors"].setdefault(k, {}).__setitem__("transform", t))
+        elif v[0] == "res":
+            k = v[1]
+            cur = settings(st, by_key[k])[0]
+            modes, seen = [], set()
+            for am in by_key[k]["availableModes"]:
+                mm = am.removesuffix("Hz")
+                if mm not in seen:
+                    seen.add(mm); modes.append(mm)
+            r = menu("Resolution", [(mark(cur == "preferred") + "Automatic (recommended)", "preferred")] +
+                     [(mark(mm == cur) + mm.replace("@", "  @ ") + " Hz", mm) for mm in modes])
+            if r:
+                change(st, lambda s: s["monitors"].setdefault(k, {}).__setitem__(
+                    "mode", None if r == "preferred" else r))
+        elif v[0] == "scale":
+            k = v[1]
+            cur = settings(st, by_key[k])[1]
+            sc = menu("Scale", [(mark(abs(x - cur) < 0.01) + f"{int(x * 100)} %", x) for x in SCALES])
+            if sc:
+                change(st, lambda s: s["monitors"].setdefault(k, {}).__setitem__("scale", sc))
+        elif v[0] == "main":
+            k = v[1]
+            change(st, lambda s: prof(s).__setitem__("main", k))
+        elif v[0] == "reset":
+            def f(s):
+                s["profiles"].pop(topo, None)
+                for k in by_key:
+                    s["monitors"].pop(k, None)
+            change(st, f)
+
+
+# ── Hotplug watcher ───────────────────────────────────────────────────────────
+def watch():
+    sock_path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "hypr",
+                             os.environ["HYPRLAND_INSTANCE_SIGNATURE"], ".socket2.sock")
+    apply()                                           # the screens may have changed while off
+    while True:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock_path)
+            buf = b""
+            while True:
+                data = s.recv(4096)
+                if not data:
+                    break
+                buf += data
+                *lines, buf = buf.split(b"\n")
+                if any(l.startswith((b"monitoradded", b"monitorremoved")) for l in lines):
+                    time.sleep(1.5)                   # debounce: plugging fires several events
+                    s.setblocking(False)
+                    try:
+                        while s.recv(65536):          # drop the events that piled up meanwhile
+                            pass
+                    except BlockingIOError:
+                        pass
+                    s.setblocking(True)
+                    # Enabling/disabling outputs ourselves also fires these events, but the set
+                    # of connected screens ("monitors all") is unchanged, so the generated file
+                    # is identical and apply() does not reload: no feedback loop.
+                    apply()
+        except OSError:
+            time.sleep(2)                             # Hyprland restarting: reconnect
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "--apply":
+        apply(force="--force" in sys.argv)
+    elif arg == "--watch":
+        watch()
+    else:
+        main_menu()

@@ -31,7 +31,8 @@ case "$theme" in
     *)               border='rgba(1ae6ccee)'  ; accent="51, 204, 255"  ;;  # BLUE default: avg of 33ccff + 00ff99
 esac
 
-hyprctl keyword general:col.active_border "$border"
+# Hyprland 0.57+: runtime option changes go through `hyprctl eval` (hyprctl keyword is gone)
+hyprctl eval "hl.config({ general = { col = { active_border = \"$border\" } } })" >/dev/null
 
 # Write themed wofi CSS for both pickers (background matches hypr-app-launcher GTK window)
 write_wofi_css() {
@@ -100,3 +101,7 @@ EOF
 write_wofi_css "$HOME/.config/wofi/style-wallpaper.css"    "Wallpaper picker"
 write_wofi_css "$HOME/.config/wofi/style-settings.css"      "Settings picker"
 write_wofi_css "$HOME/.config/wofi/style-waybar-theme.css" "Waybar theme picker"
+
+# hypr-menu (quick menu, SUPER+S) reads its single accent colour from here
+mkdir -p "$HOME/.config/hypr-menu"
+echo "$accent" > "$HOME/.config/hypr-menu/accent"

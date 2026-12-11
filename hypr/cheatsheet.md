@@ -1,4 +1,4 @@
-# 󰌌  Hyprland Keybindings
+# Hyprland Keybindings
 
 ## Apps & Launchers
 
@@ -6,48 +6,63 @@
 |-----------------------|------------------------------|
 | `SUPER` + `Q`         | Terminal (kitty)             |
 | `SUPER` + `E`         | File manager                 |
-| `SUPER` + `R`         | App launcher (menu)          |
-| `SUPER` + `SPACE`     | Launcher                     |
-| `SUPER` + `A`         | App launcher (icon grid)     |
-| `SUPER` + `C`         | Claude AI                    |
-| `SUPER` + `W`         | Wallpaper picker             |
-| `SUPER` + `O`         | Waybar theme picker          |
-| `SUPER` + `L`         | Lock screen                  |
-| `SUPER` + `M`         | Power menu (shutdown/restart/sleep) |
-| `SUPER` + `D`         | Rnote (sketch canvas)        |
-| `Print`               | Screenshot region → annotate |
+| `SUPER` + `R`         | Search apps                  |
+| `SUPER` + `SPACE`     | Quick launcher               |
+| `SUPER` + `A`         | App grid                     |
+| `SUPER` + `C`         | Claude                       |
+| `SUPER` + `D`         | Rnote (sketch)               |
+| `SUPER` + `T`         | Reopen closed window (again = older) |
+| `SUPER` + `Return`    | Send Enter to all windows here |
+
+## Capture
+
+| Keys                  | Action                       |
+|-----------------------|------------------------------|
+| `Print`               | Screenshot region, annotate  |
+| `Right-click`         | Quick menu (in kitty)        |
+| `SUPER` + `Middle-click` | Quick menu (anywhere)     |
 
 ## Windows
 
-| Keys                            | Action                       |
-|---------------------------------|------------------------------|
-| `SUPER` + `X`                   | Close window                 |
-| `SUPER` + `F`                   | Toggle floating              |
-| `SUPER` + `Z`                   | Fullscreen (hides waybar)    |
-| `SUPER` + `P`                   | Pseudo-tile (dwindle)        |
-| `SUPER` + `J`                   | Toggle split direction       |
-| `SUPER` + `←/↓/↑/→`            | Move focus                   |
-| `SUPER` + `SHIFT` + `←/↓/↑/→`  | Move window                  |
+| Keys                            | Action                 |
+|---------------------------------|------------------------|
+| `SUPER` + `X`                   | Close window           |
+| `SUPER` + `F`                   | Toggle floating        |
+| `SUPER` + `Z`                   | Fullscreen, hide bar   |
+| `SUPER` + `P`                   | Pseudo-tile            |
+| `SUPER` + `J`                   | Toggle split           |
+| `SUPER` + `G`                   | Pause/resume PiP dodge |
+| `SUPER` + `Arrows`              | Move focus             |
+| `SUPER` + `Left-drag`           | Move window            |
+| `SUPER` + `Right-drag`          | Resize window          |
 
 ## Workspaces
 
-| Keys                       | Action                       |
-|----------------------------|------------------------------|
-| `SUPER` + `,` / `.`        | Cycle workspaces             |
-| `SUPER` + `N`              | Toggle scratchpad            |
-| `SUPER` + `SHIFT` + `N`    | Send to scratchpad           |
+| Keys                       | Action                      |
+|----------------------------|-----------------------------|
+| `SUPER` + `1-0`            | Go to desktop               |
+| `SUPER` + `SHIFT` + `1-0`  | Send window to desktop      |
+| `SUPER` + `,` / `.`        | Previous / next desktop     |
+| `SUPER` + `SHIFT` + `,` / `.` | Send to open desktop     |
+| `SUPER` + `Scroll`         | Cycle desktops              |
+| `SUPER` + `N`              | Toggle scratchpad           |
+| `SUPER` + `SHIFT` + `N`    | Send to scratchpad          |
 
-## System
+## Look & Settings
 
 | Keys                   | Action                       |
 |------------------------|------------------------------|
-| `SUPER` + `S`          | System menu: network · speeds · auto sleep · snapshots |
-| `SUPER` + `I`          | Settings (gaps/border/cursor) |
-| `SUPER` + `H`          | Show this cheatsheet         |
-| `SUPER` + `SHIFT` + `R`| Reload Hyprland config       |
-| `XF86AudioRaise/Lower` | Volume up / down             |
-| `XF86AudioMute`        | Mute toggle                  |
-| `XF86MonBrightness±`   | Brightness                   |
+| `SUPER` + `W`          | Wallpaper                    |
+| `SUPER` + `O`          | Waybar colour / style / outline |
+| `SUPER` + `I`          | Gaps, border, cursor         |
+| `SUPER` + `S`          | System menu                  |
+| `SUPER` + `SHIFT` + `P`| Displays                     |
+| `SUPER` + `H`          | This cheatsheet              |
+| `SUPER` + `SHIFT` + `R`| Reload Hyprland              |
 
----
-*Close with `SUPER+X` · edit `~/.config/hypr/cheatsheet.md`*
+## Session
+
+| Keys                   | Action                       |
+|------------------------|------------------------------|
+| `SUPER` + `L`          | Lock screen                  |
+| `SUPER` + `M`          | Power menu                   |

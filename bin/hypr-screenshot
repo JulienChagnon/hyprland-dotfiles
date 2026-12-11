@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# hypr-screenshot (Print): select a region, then the shot is ALREADY in the clipboard and
+# saved to ~/Pictures/Screenshots. The editor (satty) only opens if the notification is
+# clicked; ignoring it (it times out after 7 s) or dismissing it does nothing more.
+#
+# Why wl-copy and not the editor's copy: on Wayland the app that copied must keep running
+# to hand the data to whoever pastes. wl-copy forks a small background process that keeps
+# serving the image until something else is copied, so the clipboard survives everything.
+
+DIR="$HOME/Pictures/Screenshots"
+mkdir -p "$DIR"
+FILE="$DIR/Screenshot_$(date +%Y-%m-%d_%H-%M-%S).png"
+
+REGION=$(slurp) || exit 0          # Esc or right click in slurp cancels: nothing happens
+grim -g "$REGION" "$FILE" || { notify-send -a Screenshot "Screenshot failed" "grim could not capture"; exit 1; }
+wl-copy --type image/png < "$FILE"
+
+# -A default=Edit: mako runs the "default" action on a left click of the notification.
+# notify-send waits for the click (or the timeout) and prints the action name it got.
+ACTION=$(notify-send -a Screenshot -i "$FILE" -A default=Edit \
+    "Screenshot copied" "Click to edit · file saved")   # short: the 340 px box fits ~30 chars
+
+if [ "$ACTION" = default ]; then
+    # Edits are saved next to the original (never over it); copy uses wl-copy (satty config)
+    satty --filename "$FILE" --output-filename "${FILE%.png}-edited.png"
+fi

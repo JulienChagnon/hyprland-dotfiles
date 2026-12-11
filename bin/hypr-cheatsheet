@@ -1,13 +1,23 @@
-#!/bin/bash
-# Hyprland keybindings cheatsheet — rendered from markdown via glow.
-# Edit ~/.config/hypr/cheatsheet.md to update.
+#!/usr/bin/env bash
+# SUPER+H: keybindings cheatsheet, shown in the same popup style as the other menus
+# (hypr-menu --view: three columns, keys drawn as key caps, any key or click closes,
+# SUPER+H again toggles it off).
+# Source: ~/.config/hypr/cheatsheet.md. Edit it there: "## Section" headings and
+# "| `SUPER` + `Q` | Action |" table rows; anything else in the file is ignored.
 
 SHEET="$HOME/.config/hypr/cheatsheet.md"
 
-if command -v glow >/dev/null 2>&1; then
-    glow -s dark -w 100 "$SHEET"
-else
-    cat "$SHEET"
-fi
-
-sleep infinity
+python3 - "$SHEET" <<'PY' | "$HOME/.local/bin/hypr-menu" --view --columns 3 \
+    --prompt "Keybindings" --hint "Any key or click to close  ·  edit ~/.config/hypr/cheatsheet.md"
+import sys
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if line.startswith("## "):
+        print("── " + line[3:])
+    elif line.startswith("|"):
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) < 2 or cells[0].startswith("-") or cells[1] == "Action":
+            continue                      # table header or separator row
+        keys = cells[0].replace("`", "")
+        print(f"{cells[1]}   ·  {keys}")
+PY

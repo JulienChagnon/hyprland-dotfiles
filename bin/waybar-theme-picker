@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# waybar-theme-picker (SUPER+O): choose a waybar COLOUR and a waybar STYLE independently.
+# waybar-theme-picker (SUPER+O): choose a waybar COLOUR, STYLE and OUTLINE independently.
+#
+#   Outline = box shape of the stat/network modules: outlines/<name>.css (lowercase names),
+#             copied over outline.css, which every themes/*.css imports. State: .active_outline
 # Network/clock toggles live in SUPER+I (hypr-settings-picker).
 #
 #   Colour = palette: themes/<COLOUR>.css + themes/<COLOUR>.jsonc + palettes/<COLOUR>.css
@@ -26,13 +29,28 @@ COLOUR_STATE="$WAYBAR/.active_theme"
 STYLE_STATE="$WAYBAR/.active_style"
 NET_STATE="$WAYBAR/.net_shown"
 CLOCK_STATE="$WAYBAR/.clock_hidden"
+OUTLINES_DIR="$WAYBAR/outlines"
+OUTLINE="$WAYBAR/outline.css"
+OUTLINE_STATE="$WAYBAR/.active_outline"
+# Colour mode: "pattern" (the theme's own gradient / per-module colours) or "uniform"
+# (everything in the palette's @accent, colour-modes/uniform.css). Applies to every style.
+# No state yet: keep today's look (MINIMUM used to be uniform, PERSONAL pattern).
+MODE_STATE="$WAYBAR/.colour_mode"
+UNIFORM="$WAYBAR/colour-modes/uniform.css"
+colour_mode() {
+    local m; m=$(cat "$MODE_STATE" 2>/dev/null)
+    if [ -z "$m" ]; then
+        [ "$(cat "$WAYBAR/.active_style" 2>/dev/null)" = "MINIMUM" ] && m=uniform || m=pattern
+    fi
+    echo "$m"
+}
 
 # Rewrite modules-right in the generated config.jsonc according to the SUPER+I network
 # toggle. Values passed via argv/env, not spliced into the Python source, so names with
 # quotes or spaces can't break it.
 apply_net_state() {
-    local with_net='"modules-right": ["custom/weather", "cpu", "memory", "pulseaudio", "tray", "custom/sep", "custom/net-wifi", "custom/net-eth"]'
-    local without_net='"modules-right": ["custom/weather", "cpu", "memory", "pulseaudio", "tray"]'
+    local with_net='"modules-right": ["custom/weather", "cpu", "custom/gpu", "memory", "pulseaudio", "tray", "custom/sep", "custom/net-wifi", "custom/net-eth"]'
+    local without_net='"modules-right": ["custom/weather", "cpu", "custom/gpu", "memory", "pulseaudio", "tray"]'
     local want="$without_net"
     [ -f "$NET_STATE" ] && want="$with_net"
     WANT="$want" python3 -c '
@@ -79,8 +97,57 @@ build() {
         cp "$s_dir/config.jsonc" "$CONFIG"
     fi
 
+    # "Uniform colour" switch: append the colour layer last (any style). It needs @accent,
+    # which PERSONAL's style.css does not define yet, so add the palette first there.
+    if [ "$(colour_mode)" = "uniform" ]; then
+        {
+            if [ "$style" = "PERSONAL" ]; then
+                printf '\n/* ═══ palette: %s ═══ */\n' "$colour"
+                cat "$PALETTES_DIR/$colour.css" 2>/dev/null || echo '@define-color accent #ffffff;'
+            fi
+            printf '\n/* ═══ colour layer: uniform ═══ */\n'
+            cat "$UNIFORM"
+        } >> "$STYLE"
+    fi
+
     apply_net_state "$CONFIG"
     apply_clock_state "$CONFIG"
+    apply_hidden_workspaces "$CONFIG"
+    apply_colour_mode_text "$CONFIG"
+}
+
+# Uniform colour mode also covers the TEXT: the PERSONAL theme configs colour each value
+# inline (CPU <span foreground='#4a82d0'>{usage}%</span>), and an inline Pango colour
+# beats any CSS, so those spans are removed here and the value takes the module colour
+# (the accent) like its label. Comment lines (//) are left as they are. Pattern mode
+# keeps the theme's own colours, so nothing is touched then.
+apply_colour_mode_text() {
+    [ "$(colour_mode)" = "uniform" ] || return 0
+    python3 -c '
+import re, sys
+p = sys.argv[1]
+out = []
+for line in open(p).read().split("\n"):
+    if not line.lstrip().startswith("//"):
+        line = re.sub(r"<span foreground=.#[0-9a-fA-F]{3,8}.>(.*?)</span>", r"\1", line)
+    out.append(line)
+open(p, "w").write("\n".join(out))
+' "$1"
+}
+
+# The OpenVRX converter output's workspace is named "bench" (hyprland.lua); never show it.
+# config.jsonc is regenerated from themes/*.jsonc or styles/*/config.jsonc on every pick,
+# so the rule is re-added here rather than kept in one of those templates.
+apply_hidden_workspaces() {
+    # The inserted line goes in via the environment (like WANT above), so no quote escaping.
+    LINE='        "ignore-workspaces": ["^bench$"],' python3 -c '
+import os, re, sys
+p = sys.argv[1]
+s = open(p).read()
+if "ignore-workspaces" not in s:
+    s = re.sub(r"(\"hyprland/workspaces\"\s*:\s*\{)", lambda m: m.group(1) + "\n" + os.environ["LINE"], s, count=1)
+    open(p, "w").write(s)
+' "$1"
 }
 
 # ── Collect choices ──────────────────────────────────────────────────────────
@@ -103,40 +170,67 @@ cur_style=$(cat "$STYLE_STATE" 2>/dev/null)
 cur_style="${cur_style^^}"
 [ -z "$cur_style" ] || [ "$cur_style" != "PERSONAL" -a ! -d "$STYLES_DIR/$cur_style" ] && cur_style="PERSONAL"
 
+# Outlines: lowercase file names, so they can never clash with a colour or style (UPPERCASE).
+mapfile -t outlines < <(find "$OUTLINES_DIR" -maxdepth 1 -name "*.css" -printf '%f\n' 2>/dev/null | sed 's/\.css$//' | sort)
+cur_outline=$(cat "$OUTLINE_STATE" 2>/dev/null)
+if [ -z "$cur_outline" ]; then
+    # No state yet: find which outlines/ file outline.css is a copy of.
+    for o in "${outlines[@]}"; do cmp -s "$OUTLINES_DIR/$o.css" "$OUTLINE" && cur_outline="$o" && break; done
+fi
+
+# --rebuild: no menu, regenerate style.css / config.jsonc / outline.css from the current
+# state and restart waybar. Use it after editing any source file (themes/, styles/,
+# outlines/, colour-modes/, module-geometry.css), since the generated files are copies.
+if [ "$1" = "--rebuild" ]; then
+    [ -n "$cur_outline" ] && [ -f "$OUTLINES_DIR/$cur_outline.css" ] && cp "$OUTLINES_DIR/$cur_outline.css" "$OUTLINE"
+    build "$cur_colour" "$cur_style" || exit 1
+    ~/.local/bin/hypr-border-sync
+    pkill -x waybar
+    sleep 0.3
+    waybar >/dev/null 2>&1 &
+    disown
+    exit 0
+fi
+
 dot() { [[ "$1" == "$2" ]] && printf "  ●"; }
 
-# Divider rows. wofi has no "non-selectable row" option, so a divider that gets
-# picked (Enter or click) is ignored and the menu simply reopens. Dividers always
-# contain "──", which no colour or style name may contain.
-DIV_COLOUR="──── Colour ──────────────"
-DIV_STYLE="──── Style ───────────────"
+# Menu drawn by hypr-menu: "──" lines are section headers (not selectable). Each row
+# carries a small PNG preview after a \x1f separator (drawn by hypr-menu-icons); hypr-menu
+# shows the image and prints only the text part back.
+ICONS="$HOME/.cache/hypr-menu/icons"
+"$HOME/.local/bin/hypr-menu-icons"        # refresh previews (outline ones use the current accent)
+US=$'\x1f'
 
-display_list="$DIV_COLOUR"
-for c in "${colours[@]}"; do display_list+="\n$c$(dot "$c" "$cur_colour")"; done
-display_list+="\n$DIV_STYLE"
-for s in "${styles[@]}"; do display_list+="\n$s$(dot "$s" "$cur_style")"; done
+mode=$(colour_mode)
+[ -f "$MODE_STATE" ] || echo "$mode" > "$MODE_STATE"   # pin the inferred default once, before any change
+if [ "$mode" = uniform ]; then
+    mode_row="Uniform colour   ·  on${US}icon:$ICONS/set-uniform-on.png"
+else
+    mode_row="Uniform colour   ·  off${US}icon:$ICONS/set-uniform-off.png"
+fi
 
-while :; do
-    (sleep 0.3 && hyprctl dispatch focuswindow class:wofi 2>/dev/null) &
+rows=("── Colour" "$mode_row")
+for c in "${colours[@]}";  do rows+=("$c$(dot "$c" "$cur_colour")${US}icon:$ICONS/colour-$c.png"); done
+rows+=("── Style")
+for s in "${styles[@]}";   do rows+=("$s$(dot "$s" "$cur_style")${US}icon:$ICONS/style-$s.png"); done
+rows+=("── Outline")
+for o in "${outlines[@]}"; do rows+=("$o$(dot "$o" "$cur_outline")${US}icon:$ICONS/outline-$o.png"); done
 
-    chosen=$(printf "%b" "$display_list" | wofi --dmenu \
-        --prompt "  Waybar Colour / Style" \
-        --width 400 \
-        --height 460 \
-        --cache-file /dev/null \
-        --style "$HOME/.config/wofi/style-waybar-theme.css")
-
-    [ -z "$chosen" ] && exit 0          # Esc / closed: do nothing
-    [[ "$chosen" == *"──"* ]] || break  # real entry: leave the loop
-done
+chosen=$(printf '%s\n' "${rows[@]}" | "$HOME/.local/bin/hypr-menu" --prompt "Waybar" --icon-size native) || exit 0
 chosen="${chosen%  ●}"
 
 # A name is a colour if themes/<name>.css exists, else a style. (So a style folder must
 # never share a colour's name: rule 6 in styles/README.md.)
-if [ -f "$THEMES_DIR/$chosen.css" ]; then
+if [[ "$chosen" == "Uniform colour"* ]]; then
+    [ "$mode" = uniform ] && echo pattern > "$MODE_STATE" || echo uniform > "$MODE_STATE"
+elif [ -f "$THEMES_DIR/$chosen.css" ]; then
     cur_colour="$chosen"
 elif [ "$chosen" = "PERSONAL" ] || [ -d "$STYLES_DIR/$chosen" ]; then
     cur_style="$chosen"
+elif [ -f "$OUTLINES_DIR/$chosen.css" ]; then
+    # The theme CSS imports outline.css by name, so swapping that one file is enough.
+    cp "$OUTLINES_DIR/$chosen.css" "$OUTLINE" || exit 1
+    echo "$chosen" > "$OUTLINE_STATE"
 else
     exit 1
 fi
@@ -149,5 +243,10 @@ echo "$cur_style"  > "$STYLE_STATE"
 
 pkill -x waybar
 sleep 0.3
-waybar &
+waybar >/dev/null 2>&1 &
 disown
+
+# The uniform colour row is a toggle, not a final pick: reopen the menu right away so
+# it can be flipped back or followed by a colour/style/outline choice. exec replaces
+# this shell, so no picker processes pile up; Esc in the reopened menu exits as usual.
+[[ "$chosen" == "Uniform colour"* ]] && exec "$0"

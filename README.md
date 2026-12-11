@@ -175,8 +175,13 @@ Switch live with `SUPER + W`, or drop your own into `~/Pictures/wallpapers/`.
 - **Network modules**: `waybar/config.jsonc` passes interface names `wlan0`
   (Wi-Fi) and `enp0s31f6` (Ethernet) to the `waybar-net` script — change these to
   match your machine (`ip -br link`).
-- **Monitor**: `hypr/hyprland.conf` uses `monitor = , preferred, auto, auto`
-  (auto-detects). The lock/wallpaper restore logic assumes a single output.
+- **Config format**: `hypr/hyprland.lua` uses the Lua config of Hyprland 0.57+
+  (there is no `hyprland.conf` any more). Two optional files next to it are
+  loaded if present: `host.lua` (per-machine env vars and the main monitor) and
+  `displays.lua` (written by `hypr-displays`, `SUPER + SHIFT + P`).
+- **Monitor**: unknown outputs fall back to `preferred, auto, auto` (auto-detects);
+  set your main screen in `host.lua` or with `SUPER + SHIFT + P`. The
+  lock/wallpaper restore logic assumes a single output.
 - **App grid icons**: `SUPER + A` references icon files under
   `/usr/share/icons/Mint-Y/`; install the Mint-Y icon theme or edit the paths in
   `bin/hypr-app-launcher` if the icons don't appear.

@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Keep Chromium's picture-in-picture window out of the cursor's way.
+
+The PiP window itself is floated and pinned (shown on every workspace) by a
+window rule in ~/.config/hypr/hyprland.lua. This daemon does the dodging:
+
+  * polls the cursor position (Hyprland has no cursor-motion event) and, when
+    the cursor comes within MARGIN px of the PiP, moves the PiP to the nearest
+    screen corner that is clear of the cursor. Hyprland animates floating
+    moves ("windows" animation), so the move is smooth.
+  * places a newly opened PiP in the bottom-right corner.
+  * leaves it alone while you drag it yourself (it moved and we did not move it).
+  * pauses entirely while ~/.cache/hypr-pip-dodge/off exists, so you can reach
+    the PiP controls; SUPER+G toggles that file (hypr-pip-dodge toggle).
+
+Talks to Hyprland's request socket directly (no hyprctl process per poll),
+so polling at 25 Hz costs next to nothing.
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+POLL = 0.04          # cursor poll period, s (25 Hz)
+REFRESH = 0.5        # how often the window/monitor list is re-read, s
+MARGIN = 24          # px around the PiP that already counts as "in the way"
+GAP = 16             # px between the PiP and the screen edge
+COOLDOWN = 0.45      # s after a move before dodging again (animation time)
+DRAG_GRACE = 1.0     # s of no dodging after the user moved the PiP
+TITLES = ("picture in picture", "picture-in-picture")
+MAX_W = 480          # a new PiP wider than this is shrunk to it (aspect kept)
+
+STATE_DIR = os.path.expanduser("~/.cache/hypr-pip-dodge")
+OFF_FILE = os.path.join(STATE_DIR, "off")
+
+
+def sock_path():
+    xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return f"{xdg}/hypr/{os.environ['HYPRLAND_INSTANCE_SIGNATURE']}/.socket.sock"
+
+
+def request(msg):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(sock_path())
+        s.sendall(msg.encode())
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        return b"".join(chunks).decode(errors="replace")
+    finally:
+        s.close()
+
+
+def query(what):
+    return json.loads(request(f"j/{what}"))
+
+
+def move(addr, x, y):
+    request(f'dispatch hl.dsp.window.move({{ window = "address:{addr}", x = {int(x)}, y = {int(y)} }})')
+
+
+def is_pip(c):
+    # Title only: Chromium on Wayland leaves the PiP window's class EMPTY.
+    return c.get("title", "").lower() in TITLES
+
+
+def dispatch(lua):
+    request(f"dispatch {lua}")
+
+
+def adopt(c):
+    """Make sure a PiP is floating, pinned and not huge. Returns its (w, h)."""
+    addr = c["address"]
+    sel = f'window = "address:{addr}"'
+    if not c.get("floating"):
+        dispatch(f"hl.dsp.window.float({{ {sel} }})")
+    if not c.get("pinned"):
+        dispatch(f"hl.dsp.window.pin({{ {sel} }})")      # toggles: only when unpinned
+    w, h = c["size"]
+    if w > MAX_W:
+        w, h = MAX_W, round(h * MAX_W / w)
+        dispatch(f"hl.dsp.window.resize({{ {sel}, x = {w}, y = {h} }})")
+    return w, h
+
+
+def usable_area(mon):
+    """Monitor rectangle minus reserved space (waybar), in layout coordinates."""
+    l, t, r, b = mon.get("reserved", [0, 0, 0, 0])
+    scale = mon.get("scale", 1) or 1
+    w, h = mon["width"] / scale, mon["height"] / scale
+    return mon["x"] + l, mon["y"] + t, mon["x"] + w - r, mon["y"] + h - b
+
+
+def corners(area, w, h):
+    x0, y0, x1, y1 = area
+    left, right = x0 + GAP, x1 - GAP - w
+    top, bottom = y0 + GAP, y1 - GAP - h
+    return [(right, bottom), (right, top), (left, bottom), (left, top)]
+
+
+def near(cx, cy, x, y, w, h):
+    return x - MARGIN <= cx <= x + w + MARGIN and y - MARGIN <= cy <= y + h + MARGIN
+
+
+def toggle():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if os.path.exists(OFF_FILE):
+        os.remove(OFF_FILE)
+        msg = "PiP dodging on"
+    else:
+        open(OFF_FILE, "w").close()
+        msg = "PiP dodging paused (SUPER+G to resume)"
+    subprocess.run(["notify-send", "-t", "1500", "Picture in picture", msg], check=False)
+
+
+def run():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    pip = None                 # (address, x, y, w, h)
+    area = None
+    seen = set()               # PiP addresses already placed once
+    expected = None            # position we last moved it to
+    last_refresh = 0.0
+    last_move = 0.0
+    user_moved_at = 0.0
+
+    while True:
+        now = time.monotonic()
+        try:
+            if now - last_refresh >= REFRESH or pip is None and now - last_refresh >= 1.0:
+                last_refresh = now
+                found = next((c for c in query("clients") if is_pip(c)), None)
+                if found is None:
+                    pip = None
+                else:
+                    (x, y), (w, h) = found["at"], found["size"]
+                    addr = found["address"]
+                    if pip and pip[0] == addr and (x, y) != (pip[1], pip[2]) and (x, y) != expected:
+                        user_moved_at = now            # moved, and not by us: a drag
+                    pip = (addr, x, y, w, h)
+                    mon = next((m for m in query("monitors") if m["id"] == found["monitor"]), None)
+                    area = usable_area(mon) if mon else None
+                    if addr not in seen and area:      # new PiP: pin, size, bottom-right
+                        seen.add(addr)
+                        w, h = adopt(found)
+                        tx, ty = corners(area, w, h)[0]
+                        move(addr, tx, ty)
+                        expected, last_move = (tx, ty), now
+                        pip = (addr, tx, ty, w, h)
+
+            if (pip and area and not os.path.exists(OFF_FILE)
+                    and now - last_move >= COOLDOWN and now - user_moved_at >= DRAG_GRACE):
+                cur = query("cursorpos")
+                cx, cy = cur["x"], cur["y"]
+                addr, x, y, w, h = pip
+                if near(cx, cy, x, y, w, h):
+                    # nearest clear corner: the shortest, least surprising move
+                    options = [(abs(tx - x) + abs(ty - y), tx, ty)
+                               for tx, ty in corners(area, w, h)
+                               if not near(cx, cy, tx, ty, w, h)]
+                    if options:
+                        _, tx, ty = min(options)
+                        move(addr, tx, ty)
+                        expected, last_move = (tx, ty), now
+                        pip = (addr, tx, ty, w, h)
+        except (OSError, ValueError, KeyError):
+            time.sleep(1.0)        # Hyprland restarting or busy: try again shortly
+        time.sleep(POLL)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["toggle"]:
+        toggle()
+    else:
+        run()

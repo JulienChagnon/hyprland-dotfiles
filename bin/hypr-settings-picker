@@ -8,8 +8,8 @@ KITTY_CONF="$HOME/.config/kitty/kitty.conf"
 
 apply_net_state() {
     local file="$1"
-    local with_net='"modules-right": ["custom/weather", "cpu", "memory", "pulseaudio", "tray", "custom/sep", "custom/net-wifi", "custom/net-eth"]'
-    local without_net='"modules-right": ["custom/weather", "cpu", "memory", "pulseaudio", "tray"]'
+    local with_net='"modules-right": ["custom/weather", "cpu", "custom/gpu", "memory", "pulseaudio", "tray", "custom/sep", "custom/net-wifi", "custom/net-eth"]'
+    local without_net='"modules-right": ["custom/weather", "cpu", "custom/gpu", "memory", "pulseaudio", "tray"]'
     if [ -f "$NET_STATE" ]; then
         python3 -c "
 import re
@@ -84,18 +84,21 @@ open(path, 'w').write(content)
     done
 }
 
-wifi=$'\uf1eb'  # Font Awesome 6 Free wifi glyph
+# Menu drawn by hypr-menu with small PNG previews (hypr-menu-icons) after a \x1f separator.
+ICONS="$HOME/.cache/hypr-menu/icons"
+"$HOME/.local/bin/hypr-menu-icons"
+ic() { printf '\x1ficon:%s/set-%s.png' "$ICONS" "$1"; }
 
 if [ -f "$NET_STATE" ]; then
-    net_label="${wifi}  Network: ON   — toggle off"
+    net_label="Network speeds   ·  on$(ic net-on)"
 else
-    net_label="${wifi}  Network: OFF  — toggle on"
+    net_label="Network speeds   ·  off$(ic net-off)"
 fi
 
 if [ -f "$CLOCK_STATE" ]; then
-    clock_label="🕐  Clock: OFF  — toggle on"
+    clock_label="Clock   ·  off$(ic clock-off)"
 else
-    clock_label="🕐  Clock: ON   — toggle off"
+    clock_label="Clock   ·  on$(ic clock-on)"
 fi
 
 # Read current values to mark active preset
@@ -106,36 +109,20 @@ cur_cursor=$(grep -m1 '^cursor_shape' "$KITTY_CONF" 2>/dev/null | awk '{print $2
 [ -z "$cur_cursor" ] && cur_cursor="block"
 
 dot() { [[ "$1" == "$2" ]] && printf " ●" || printf ""; }
+gap() { printf 'Gaps: %s%s   ·  %s / %s%s' "$1" "$(dot "${cur_gi}-${cur_go}" "$2-$3")" "$2" "$3" "$(ic "gaps-$2-$3")"; }
+bdr() { printf 'Border: %s%s   ·  %spx%s' "$1" "$(dot "$cur_bs" "$2")" "$2" "$(ic "border-$2")"; }
 
-display_list="${net_label}\n${clock_label}"
-display_list+="\n── Gaps ──────────────────────"
-display_list+="\nGaps: None   (0 / 0)$(dot "${cur_gi}-${cur_go}" "0-0")"
-display_list+="\nGaps: Small  (2 / 6)$(dot "${cur_gi}-${cur_go}" "2-6")"
-display_list+="\nGaps: Medium (3 / 12)$(dot "${cur_gi}-${cur_go}" "3-12")"
-display_list+="\nGaps: Large  (6 / 20)$(dot "${cur_gi}-${cur_go}" "6-20")"
-display_list+="\n── Border ────────────────────"
-display_list+="\nBorder: None   (0px)$(dot "$cur_bs" "0")"
-display_list+="\nBorder: Thin   (1px)$(dot "$cur_bs" "1")"
-display_list+="\nBorder: Normal (2px)$(dot "$cur_bs" "2")"
-display_list+="\nBorder: Thick  (3px)$(dot "$cur_bs" "3")"
-display_list+="\n── Cursor ────────────────────"
-display_list+="\nCursor: Block  (dim)$(dot "$cur_cursor" "block")"
-display_list+="\nCursor: Beam   (2.5px)$(dot "$cur_cursor" "beam")"
+rows=("── Waybar" "$net_label" "$clock_label"
+      "── Gaps" "$(gap None 0 0)" "$(gap Small 2 6)" "$(gap Medium 3 12)" "$(gap Large 6 20)"
+      "── Border" "$(bdr None 0)" "$(bdr Thin 1)" "$(bdr Normal 2)" "$(bdr Thick 3)"
+      "── Terminal cursor"
+      "Cursor: Block$(dot "$cur_cursor" block)   ·  dim$(ic cursor-block)"
+      "Cursor: Beam$(dot "$cur_cursor" beam)   ·  2.5px$(ic cursor-beam)")
 
-(sleep 0.3 && hyprctl dispatch focuswindow class:wofi 2>/dev/null) &
-
-chosen=$(printf "%b" "$display_list" | wofi --dmenu \
-    --prompt "  Settings" \
-    --width 380 \
-    --height 510 \
-    --cache-file /dev/null \
-    --style "$HOME/.config/wofi/style-settings.css")
-
-[ -z "$chosen" ] && exit 0
-[[ "$chosen" == "──"* ]] && exit 0
+chosen=$(printf '%s\n' "${rows[@]}" | "$HOME/.local/bin/hypr-menu" --prompt "Settings" --icon-size 32x20) || exit 0
 
 # Network toggle
-if [[ -n "$wifi" && "$chosen" == "${wifi}"* ]] || [[ "$chosen" == *"Network:"* ]]; then
+if [[ "$chosen" == "Network speeds"* ]]; then
     [ -f "$NET_STATE" ] && rm "$NET_STATE" || touch "$NET_STATE"
     apply_net_state "$CONFIG"
     apply_clock_state "$CONFIG"
@@ -147,7 +134,7 @@ if [[ -n "$wifi" && "$chosen" == "${wifi}"* ]] || [[ "$chosen" == *"Network:"* ]
 fi
 
 # Clock toggle
-if [[ "$chosen" == "🕐"* ]]; then
+if [[ "$chosen" == "Clock"* ]]; then
     [ -f "$CLOCK_STATE" ] && rm "$CLOCK_STATE" || touch "$CLOCK_STATE"
     apply_net_state "$CONFIG"
     apply_clock_state "$CONFIG"
@@ -158,13 +145,18 @@ if [[ "$chosen" == "🕐"* ]]; then
     exit 0
 fi
 
+# Hyprland 0.57+ (Lua config): runtime option changes go through `hyprctl eval`
+# with an hl.config() call; `hyprctl keyword` no longer exists.
+gaps()   { hyprctl eval "hl.config({ general = { gaps_in = $1, gaps_out = $2 } })" >/dev/null; }
+border() { hyprctl eval "hl.config({ general = { border_size = $1 } })" >/dev/null; }
+
 # Gap presets
 if [[ "$chosen" == "Gaps:"* ]]; then
     case "$chosen" in
-        *None*)   hyprctl keyword general:gaps_in 0;  hyprctl keyword general:gaps_out 0  ;;
-        *Small*)  hyprctl keyword general:gaps_in 2;  hyprctl keyword general:gaps_out 6  ;;
-        *Medium*) hyprctl keyword general:gaps_in 3;  hyprctl keyword general:gaps_out 12 ;;
-        *Large*)  hyprctl keyword general:gaps_in 6;  hyprctl keyword general:gaps_out 20 ;;
+        *None*)   gaps 0 0  ;;
+        *Small*)  gaps 2 6  ;;
+        *Medium*) gaps 3 12 ;;
+        *Large*)  gaps 6 20 ;;
     esac
     exit 0
 fi
@@ -172,10 +164,10 @@ fi
 # Border presets
 if [[ "$chosen" == "Border:"* ]]; then
     case "$chosen" in
-        *None*)   hyprctl keyword general:border_size 0 ;;
-        *Thin*)   hyprctl keyword general:border_size 1 ;;
-        *Normal*) hyprctl keyword general:border_size 2 ;;
-        *Thick*)  hyprctl keyword general:border_size 3 ;;
+        *None*)   border 0 ;;
+        *Thin*)   border 1 ;;
+        *Normal*) border 2 ;;
+        *Thick*)  border 3 ;;
     esac
     exit 0
 fi

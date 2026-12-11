@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# hypr-clipboard (SUPER+V): the last 10 clipboard entries in a popup at the mouse pointer.
+# Click a row (or arrows + Enter) to copy it back to the clipboard; Esc closes.
+#
+# History comes from cliphist, fed by two watchers started in hyprland.lua:
+#   wl-paste --type text  --watch cliphist store
+#   wl-paste --type image --watch cliphist store
+# (Wayland keeps no history itself: the clipboard only ever holds the current item.)
+# The popup is hypr-menu (same look as SUPER+S / SUPER+O), which scrolls when it is
+# taller than the screen.
+#
+# Each row ends in "   ·  N" (hypr-menu shows it dimmed on the right): N is the entry's
+# position, and since hypr-menu prints the chosen line back, it is also how the pick is
+# mapped back to its cliphist id.
+
+SHOW=10
+THUMBS="$HOME/.cache/hypr-menu/clip"
+US=$'\x1f'
+
+command -v cliphist >/dev/null || {
+    notify-send -a Clipboard "Clipboard history unavailable" "cliphist is not installed"; exit 1; }
+
+mapfile -t entries < <(cliphist list | head -n "$SHOW")   # "ID<TAB>preview", newest first
+if [ ${#entries[@]} -eq 0 ]; then
+    notify-send -a Clipboard "Clipboard history is empty"; exit 0
+fi
+
+mkdir -p "$THUMBS"
+find "$THUMBS" -name '*.png' -mmin +1440 -delete 2>/dev/null   # old thumbnails
+
+rows=("── Clipboard")
+ids=()
+n=0
+for e in "${entries[@]}"; do
+    id=${e%%$'\t'*} preview=${e#*$'\t'}
+    n=$((n + 1)); ids[n]=$id
+    if [[ "$preview" == "[[ binary data"* ]]; then
+        # cliphist's preview of an image: "[[ binary data 85 KiB png 1920x1080 ]]"
+        dims=$(grep -oE '[0-9]+x[0-9]+' <<<"$preview")
+        thumb="$THUMBS/$id.png"
+        [ -s "$thumb" ] || cliphist decode <<<"$e" > "$thumb"
+        rows+=("Image  ${dims:-}   ·  $n${US}icon:$thumb")
+    else
+        # cliphist's preview is already one line. Drop any invalid UTF-8 (GTK refuses the
+        # whole menu over one bad byte), tabs to spaces, no stray row separator, trimmed,
+        # then cut to fit. Bash's own ${..} work in characters, not bytes, in a UTF-8 locale.
+        text=$(iconv -f UTF-8 -t UTF-8 -c <<<"$preview")
+        text=${text//$'\t'/ }
+        text=${text//   ·  / · }
+        text=${text#"${text%%[! ]*}"}
+        [ ${#text} -gt 56 ] && text="${text:0:55}…"
+        rows+=("$text   ·  $n")
+    fi
+done
+
+chosen=$(printf '%s\n' "${rows[@]}" | "$HOME/.local/bin/hypr-menu" --at-cursor --icon-size 64x36) || exit 0
+n=${chosen##*·  }
+[[ "$n" =~ ^[0-9]+$ ]] && [ -n "${ids[n]:-}" ] || exit 1
+
+# cliphist decode takes the original "ID<TAB>preview" line (it only needs the id)
+cliphist decode <<<"${ids[n]}"$'\t' | wl-copy

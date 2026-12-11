@@ -4,5 +4,5 @@ ws=$(hyprctl activeworkspace -j | jq -r '.id')
 hyprctl clients -j | jq -r --argjson ws "$ws" \
     '.[] | select(.workspace.id == $ws) | .address' | \
 while read -r addr; do
-    hyprctl dispatch sendshortcut ", Return, address:$addr"
+    hyprctl dispatch "hl.dsp.send_shortcut({ mods = \"\", key = \"Return\", window = \"address:$addr\" })" >/dev/null
 done

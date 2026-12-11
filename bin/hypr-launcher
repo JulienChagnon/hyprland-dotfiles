@@ -43,7 +43,7 @@ while IFS= read -r line; do
     fi
 done < "$CONFIG"
 
-(sleep 0.25 && hyprctl dispatch focuswindow class:wofi 2>/dev/null) &
+(sleep 0.25 && hyprctl dispatch 'hl.dsp.focus({ window = "class:wofi" })' >/dev/null 2>&1) &
 
 chosen=$(printf "%b" "$display_list" | wofi --dmenu \
     --prompt "  Launch" \

@@ -12,6 +12,7 @@ APPS = [
     ("Obsidian", "flatpak run md.obsidian.Obsidian",         "/usr/share/icons/Mint-Y/apps/256/md.obsidian.Obsidian.png"),
     ("VSCode",   "code",                                     "/usr/share/icons/Mint-Y/apps/256/visual-studio-code.png"),
     ("Chat",     "chromium-browser --app=https://chat.google.com/ --class=google-chat", "/usr/share/icons/Mint-Y/apps/256/GoogleChat-chat.google.com.png"),
+    ("Text",     "gnome-text-editor",                        "/usr/share/icons/Mint-Y/apps/256/accessories-text-editor.png"),
 ]
 
 CSS = b"""
