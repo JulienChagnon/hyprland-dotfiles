@@ -86,7 +86,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("mako")
     hl.exec_cmd("waybar")
     hl.exec_cmd("flatpak run com.dropbox.Client")
-    hl.exec_cmd("bash -c 'nohup /home/JulienMTB/.local/bin/waybar-ram-logger >/dev/null 2>&1 &'")
+    hl.exec_cmd("bash -c 'nohup ~/.local/bin/waybar-ram-logger >/dev/null 2>&1 &'")
     -- Desktop portal: bring up graphical-session.target so xdg-desktop-portal
     -- starts (full-screen / window sharing in Chromium, screenshots, etc.)
     hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP")
